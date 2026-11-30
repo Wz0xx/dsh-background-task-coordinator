@@ -67,7 +67,11 @@ function resolveDataDir(configHint) {
   // 原正则只挡 `\/:*?"<>|` 和控制字符，空格能过 —— 于是 profile 名为 `my profile`
   // 时会生成带空格的目录名，在 shell / 命令行工具里要一路加引号，很容易踩坑。
   // 连带效果：名字被清洗过就走 fingerprint 分支，两个不同原名不会撞同一目录。
-  const sanitize = (s) => s.replace(/[\\/:*?"<>|\s\u0000-\u001f]/g, '_').slice(0, 48) || 'default';
+  const sanitize = (s) => {
+    const cleaned = s.replace(/[\\/:*?"<>|\s\u0000-\u001f]/g, '_').slice(0, 48);
+    if (!cleaned || /^\.+$/.test(cleaned)) return 'default';
+    return cleaned;
+  };
   const shortHash = (p) => {
     const norm = process.platform === 'win32' ? p.toLowerCase() : p;
     return createHash('sha256').update(norm).digest('hex').slice(0, 8);
@@ -149,6 +153,54 @@ function scrubbedParentEnv(baseEnv = process.env) {
   return out;
 }
 
+function mergeChildEnv(baseEnv, overlayEnv) {
+  const out = {};
+  const isWin = process.platform === 'win32';
+  const upperIndex = isWin ? new Map() : null;
+  const setKey = (k, v) => {
+    if (v === undefined) return;
+    if (upperIndex) {
+      const up = k.toUpperCase();
+      const prev = upperIndex.get(up);
+      if (prev && prev !== k) delete out[prev];
+      upperIndex.set(up, k);
+    }
+    out[k] = v;
+  };
+  for (const [k, v] of Object.entries(baseEnv || {})) setKey(k, v);
+  if (overlayEnv && typeof overlayEnv === 'object') {
+    for (const [k, v] of Object.entries(overlayEnv)) setKey(k, v);
+  }
+  return out;
+}
+
+function expandCmdEnvOnce(cmdLine, env, cwd) {
+  const upperMap = new Map();
+  for (const [k, v] of Object.entries(env || {})) {
+    if (v !== undefined) upperMap.set(k.toUpperCase(), String(v));
+  }
+  if (cwd && !upperMap.has('CD')) upperMap.set('CD', String(cwd));
+  let out = '';
+  let i = 0;
+  while (i < cmdLine.length) {
+    if (cmdLine[i] === '%') {
+      const next = cmdLine.indexOf('%', i + 1);
+      if (next > i + 1) {
+        const name = cmdLine.slice(i + 1, next);
+        const val = upperMap.get(name.toUpperCase());
+        if (val !== undefined) {
+          out += val;
+          i = next + 1;
+          continue;
+        }
+      }
+    }
+    out += cmdLine[i];
+    i += 1;
+  }
+  return out;
+}
+
 /**
  * 0.2.4：落盘脱敏 —— 将命令、追加指令、上下文与事件流水中明显的内联凭据替换为 [REDACTED]。
  * 只用于写 SQLite 与日志留痕，绝不改写实际传给 spawn 或 ag.followup/steer 的运行时内容。
@@ -163,7 +215,7 @@ function redactSecrets(input) {
     '[REDACTED]',
   );
   s = s.replace(
-    /\b([A-Za-z_][A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASS(?:WORD|WD)?|CREDENTIAL)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s&;|]+)/gi,
+    /\b((?:[A-Za-z_][A-Za-z0-9_]*)?(?:API_?KEY|SECRET|TOKEN|PASS(?:WORD|WD)?|CREDENTIAL)[A-Za-z0-9_]*)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s&;|]+)/gi,
     '$1=[REDACTED]',
   );
   s = s.replace(
@@ -482,8 +534,14 @@ function callerSessionId(exec) {
  *   - 拿不到调用者身份（某些宿主/某些工具上下文没有 exec.agent）→ 放行但**不冒充** caller；
  *   - 两者都有且不等 → 拒绝。
  */
+const PLACEHOLDER_ID_RE = /^(current|null|undefined|none|unknown)$/i;
+function realOwner(v) {
+  const s = String(v ?? '').trim();
+  return !s || PLACEHOLDER_ID_RE.test(s) ? null : s;
+}
+
 function ownedBy(row, exec) {
-  const owner = row?.ownerSessionId ? String(row.ownerSessionId) : null;
+  const owner = realOwner(row?.ownerSessionId);
   if (!owner) return { ok: true, owner: null, caller: callerSessionId(exec) };
   const caller = callerSessionId(exec);
   if (!caller) return { ok: true, owner, caller: null };
@@ -561,7 +619,12 @@ function settleNotification(_dbRef, t, opts = {}) {
   try {
     const owner = String(t.ownerSessionId ?? '');
     const agents = (() => {
-      try { return typeof ACTIVE_CTX?.get === 'function' ? ACTIVE_CTX.get('agents') : undefined; } catch { return undefined; }
+      try {
+        if (typeof ACTIVE_CTX?.get === 'function') {
+          return ACTIVE_CTX.get('agents', false) ?? ACTIVE_CTX.get('agents');
+        }
+        return ACTIVE_CTX?.agents;
+      } catch { return undefined; }
     })();
     const ag = owner && agents ? agents.get(owner) : undefined;
     if (!ag) {
@@ -738,6 +801,19 @@ export function apply(ctx, config) {
   // 早到的 subagent/end（0.2.2，审计 P2-3）：key 是会话 id，值 { at, info }。
   // 子代理可能在前台调 task_register_delegation 之前就跑完，事件比绑定先到。
   const earlyEnds = new Map();
+  // 早到的 jobs settled（registry.start 内同步触发 settled 回调时，nativeId 尚未写回台账）。
+  const earlyJobEnds = new Map();
+  const scrubPendingMessages = (d, taskId, reason) => {
+    try {
+      for (const m of d.listPendingMessages(taskId)) {
+        d.updateMessage(m.messageId, {
+          status: 'cancelled',
+          content: redactSecrets(m.content).slice(0, 16000),
+          reason,
+        });
+      }
+    } catch { /* 清理失败不阻塞终态收敛 */ }
+  };
   const bumpMiss = (id, now) => {
     const cur = missStreak.get(id);
     const n = (cur?.n ?? 0) + 1;
@@ -799,6 +875,7 @@ export function apply(ctx, config) {
       }
       if (!gone) continue;
 
+      scrubPendingMessages(d, t.id, '任务失联（探活兜底），清理待补投指令');
       d.updateTaskFields(t.id, {
         status: 'lost',
         currentStage: 'reconciled',
@@ -885,11 +962,13 @@ export function apply(ctx, config) {
         }
         continue;
       }
-      const terminal = stMap(view.status);
-      if (!terminal) {
+      const mapped = stMap(view.status);
+      if (!mapped) {
         clearMiss(t.id);          // 还在跑
         continue;
       }
+      // A07 会合规则：已请求取消时，即使原生报 failed 也折算为 cancelled。
+      const terminal = t.status === 'cancel_requested' ? 'cancelled' : mapped;
       // 原生已终态但台账还在活动态 → 事件漏了，就地补账
       d.updateTaskFields(t.id, {
         status: terminal,
@@ -929,10 +1008,14 @@ export function apply(ctx, config) {
           objective: { type: 'string', description: 'job：第一行命令，后续行描述；subagent：任务目标' },
           conversationId: { type: 'string', description: '发起会话标识（QQ 群号/私聊/Web），缺省 current' },
         },
+        required: ['type', 'objective'],
       },
       output: textOut(),
       async execute(args, exec) {
-        const realType = args?.type === 'subagent' ? 'subagent' : 'job';
+        if (args?.type !== 'job' && args?.type !== 'subagent') {
+          return { ok: false, text: `type 必须是 "job" 或 "subagent"（收到 ${JSON.stringify(args?.type)}）` };
+        }
+        const realType = args.type;
         const title = String(args?.title ?? '').slice(0, 60) || '未命名任务';
         const objective = String(args?.objective ?? '');
         const conversationId = String(args?.conversationId ?? 'current');
@@ -940,7 +1023,8 @@ export function apply(ctx, config) {
         // 注册表认的真实会话 id（0.2.2 起 start(spec) 强制解析 spec.owner 的活 agent；
         // 字面量 "current" 会报 session "current" has no live agent）。
         // 0.2.4：复用 callerSessionId，同时识别 exec.agent.id 与 exec.agent.session.id。
-        const ownerSessionId = callerSessionId(exec) || conversationId;
+        // 拿不到真实调用者时留空（''），绝不把 'current' 或模型传的 conversationId 当 ownerSessionId。
+        const ownerSessionId = callerSessionId(exec) || '';
 
         // ---- 资源治理（任务书表 6 / A11）：创建执行器前原子占位 ----
         const d = db();
@@ -961,7 +1045,9 @@ export function apply(ctx, config) {
         // perOwner 按**真实会话**统计，不是按模型可控的 conversationId（审计 P1-1）：
         // 用 conversationId 会让所有会话挤同一份额度（全局上限形同虚设），
         // 而单会话传不同 conversationId 又能直接绕过 perOwner。
-        const mine = activeAll.filter((x) => String(x.ownerSessionId ?? '') === ownerSessionId);
+        const mine = ownerSessionId
+          ? activeAll.filter((x) => String(x.ownerSessionId ?? '') === ownerSessionId)
+          : [];
         if (mine.length >= LIMITS.perOwner) {
           return { ok: false, text: `本会话活动任务已达上限（${mine.length}/${LIMITS.perOwner}，DSH_COORD_LIMITS 可调）：${mine.map((x) => x.id).join('、')}。先 task_list 看看哪些该收尾。` };
         }
@@ -999,7 +1085,7 @@ export function apply(ctx, config) {
               updatedAt: Date.now(),
               completedAt: Date.now(),
             });
-            emitEvent(null, id, 'task.failed', 'coordinator', t.errorSummary ?? 'ctx.jobs 不可用');
+            emitEvent(null, id, 'task.failed', 'coordinator', 'ctx.jobs 不可用（缺 @deepseek-ai/dsh-tool-jobs）');
             return {
               ok: false,
               text: `ctx.jobs 不可用（探测到：${JSON.stringify(jobsProbe)}）。耗时命令需要 dsh-jobs-local 挂载。（taskId=${id}）`,
@@ -1140,6 +1226,7 @@ export function apply(ctx, config) {
                 ? 'sandboxPolicy 服务不可用'
                 : 'sandboxPolicy.resolve 无返回';
               d.updateTaskFields(id, { status: 'failed', errorSummary: `sandbox 策略不可解析: ${why}`, updatedAt: Date.now(), completedAt: Date.now() });
+              emitEvent(null, id, 'task.failed', 'coordinator', `sandbox 策略不可解析: ${why}`);
               return { ok: false, text: `建任务失败：拿不到本会话的沙箱策略（${why}），拒绝无沙箱执行。（taskId=${id}）` };
             }
             if (policy.mode === 'danger-full-access') {
@@ -1156,11 +1243,13 @@ export function apply(ctx, config) {
             } else {
               if (typeof sb?.confine !== 'function') {
                 d.updateTaskFields(id, { status: 'failed', errorSummary: 'sandbox.confine 不可用', updatedAt: Date.now(), completedAt: Date.now() });
+                emitEvent(null, id, 'task.failed', 'coordinator', 'sandbox.confine 不可用');
                 return { ok: false, text: `建任务失败：会话策略是 ${policy.mode} 但宿主没有 sandbox.confine，拒绝无沙箱执行。（taskId=${id}）` };
               }
               const sandboxed = await sb.confine(wrapped, policy);
               if (!Array.isArray(sandboxed?.argv) || !sandboxed.argv.length) {
                 d.updateTaskFields(id, { status: 'failed', errorSummary: 'sandbox.confine 返回空 argv', updatedAt: Date.now(), completedAt: Date.now() });
+                emitEvent(null, id, 'task.failed', 'coordinator', 'sandbox.confine 返回空 argv');
                 return { ok: false, text: `建任务失败：sandbox.confine 没有返回可用 argv，拒绝无沙箱执行。（taskId=${id}）` };
               }
               argv = sandboxed.argv.map(String);
@@ -1170,7 +1259,7 @@ export function apply(ctx, config) {
               // 0.2.10（装机反馈 Bug 1）：命令本体改走环境变量，绕开 verbatim 的两难。
               //
               // 只在这种形状上动手：confine 返回的末尾是 `cmd.exe /d /s /c <命令文本>`。
-              // 判定刻意写宽（允许 cmd.exe 或 cmd、可带引号、大小写不敏感），
+              // 判定刻意写宽（允许 cmd.exe 或 cmd、完整路径、可带引号、大小写不敏感），
               // 因为 confine 的实现细节不该被我猜死；匹配不上就原样放行，不做任何改变
               // —— 那是「不确定就不动」，比猜错强。
               if (process.platform === 'win32' && argv.length >= 5) {
@@ -1180,10 +1269,11 @@ export function apply(ctx, config) {
                 // 之前写成 length-4 取 exe，端到端跑出来 confine 的 argv 是 5 段，
                 // 于是 exe 取到了 '/d'、判定不成立，修复静默失效（草稿/q-e2e-quote.mjs 抓到的）。
                 const exe = String(argv[argv.length - 5]).replace(/^"+|"+$/g, '');
+                const exeBase = path.win32.basename(exe);
                 const flagD = String(argv[argv.length - 4]).toLowerCase();
                 const flagS = String(argv[argv.length - 3]).toLowerCase();
                 const flagC = String(argv[argv.length - 2]).toLowerCase();
-                if (/^cmd(\.exe)?$/i.test(exe) && (flagD === '/d' || flagD === '/q') && flagS === '/s' && flagC === '/c') {
+                if (/^cmd(\.exe)?$/i.test(exeBase) && (flagD === '/d' || flagD === '/q') && flagS === '/s' && flagC === '/c') {
                   // 把最后一段（命令本体）替换成占位符，真身进环境变量。
                   // 占位符刻意不用引号、不含空格：verbatim=false 下它也不会被转义。
                   argv[argv.length - 1] = `%${JOB_CMD_ENV}%`;
@@ -1209,16 +1299,21 @@ export function apply(ctx, config) {
             const unavailable = /without inject|not registered|unknown service|is not a function/i.test(msg);
             const label = unavailable ? 'sandbox 服务不可用' : 'sandbox 拒绝';
             d.updateTaskFields(id, { status: 'failed', errorSummary: `${label}: ${msg.slice(0, 160)}`, updatedAt: Date.now(), completedAt: Date.now() });
+            emitEvent(null, id, 'task.failed', 'coordinator', `${label}: ${msg.slice(0, 160)}`);
             const hint = unavailable
               ? '插件侧拿不到 sandbox 服务（不是你的会话有问题）'
               : '当前会话沙箱策略不允许自由 shell';
             return { ok: false, text: `建任务失败：${label}（${msg.slice(0, 160)}）——${hint}。（taskId=${id}）` };
           }
           try {
+          const baseChildEnv = mergeChildEnv(scrubbedParentEnv(), sandboxedEnv);
+          const childEnv = jobCmdViaEnv !== null
+            ? mergeChildEnv(baseChildEnv, { [JOB_CMD_ENV]: expandCmdEnvOnce(jobCmdViaEnv, baseChildEnv, cwd) })
+            : baseChildEnv;
           const jobId = registry.start({
               kind: 'bash',
               label: title,
-              owner: ownerSessionId,
+              owner: ownerSessionId || undefined,
               run(job) {
                 // 关键：用 argv（confine 后的结果），不是 parts。
                 // 0.1.4–0.1.7 一直 spawn(parts...) —— confine 白算了，沙箱 100% 绕过（审计 P0-1）。
@@ -1240,14 +1335,11 @@ export function apply(ctx, config) {
                   windowsVerbatimArguments: process.platform === 'win32' && verbatim,
                   // 0.2.4：对齐 DSH 原生 scrubbedParentEnv()，过滤宿主凭据类环境变量（KEY/PASSWORD/SECRET/TOKEN/CREDENTIAL）
                   // 与 DSH_* 内部变量；不再把未过滤的完整 process.env 继承或铺底到子进程中。
-                  // 若 sandbox.confine 返回了显式 env，则叠加在已过滤的父环境之上。
+                  // 若 sandbox.confine 返回了显式 env，则按平台大小写语义叠加在已过滤的父环境之上。
                   //
-                  // 0.2.10：jobCmdViaEnv 非 null 时（沙箱分支走环境变量），命令本体追加在最后
-                  // —— 覆盖在沙箱 env 之上，因为这是本次执行的指令，不该被隔离变量遮掉。
-                  // 变量名不能以 DSH_ 开头：scrubbedParentEnv() 会把 DSH_* 全滤掉（实测踩过）。
-                  env: jobCmdViaEnv !== null
-                    ? { ...scrubbedParentEnv(), ...(sandboxedEnv ?? {}), [JOB_CMD_ENV]: jobCmdViaEnv }
-                    : (sandboxedEnv ? { ...scrubbedParentEnv(), ...sandboxedEnv } : scrubbedParentEnv()),
+                  // 0.2.10：jobCmdViaEnv 非 null 时（沙箱分支走环境变量），先按一轮 cmd 规则展开命令内的 %VAR%，
+                  // 再写入 COORD_JOB_CMD（变量名不能以 DSH_ 开头）。
+                  env: childEnv,
                   // 非 Windows 上让子进程自成一个进程组，cancel 时才能整组杀干净；
                   // Windows 用 taskkill /T 走进程树，不需要这个。
                   detached: process.platform !== 'win32',
@@ -1367,15 +1459,35 @@ export function apply(ctx, config) {
                 };
               },
             });
-            t.nativeId = String(jobId ?? '');
+            const nid = String(jobId ?? '').trim();
+            if (!nid) {
+              const errSummary = 'ctx.jobs.start 未返回有效 jobId';
+              d.updateTaskFields(id, { status: 'failed', errorSummary: errSummary, updatedAt: Date.now(), completedAt: Date.now() });
+              emitEvent(null, id, 'task.failed', 'coordinator', errSummary);
+              return { ok: false, text: `任务已记录但启动失败：${errSummary}（taskId=${id}）` };
+            }
+            t.nativeId = nid;
             t.status = 'running';
             t.stage = 'running';
             // currentStage 必须一起推进（0.2.1，审计 P3 项）：
             // 0.2.0 只写了 status='running'，阶段还停在 'creating-executor' ——
             // task_describe 里那句「阶段：xxx」会一直报一个早就过去的阶段。
-            d.updateTaskFields(id, { status: 'running', currentStage: 'running', nativeId: t.nativeId, updatedAt: Date.now() });
-            emitEvent(null, id, 'task.started', 'coordinator', `native=${t.nativeId}`);
-            log(`job 启动：${id} → native ${t.nativeId}`);
+            const curTask = d.getTask(id);
+            if (!curTask || !TERMINAL.has(curTask.status)) {
+              d.updateTaskFields(id, { status: 'running', currentStage: 'running', nativeId: t.nativeId, updatedAt: Date.now() });
+              emitEvent(null, id, 'task.started', 'coordinator', `native=${t.nativeId}`);
+              log(`job 启动：${id} → native ${t.nativeId}`);
+              const earlyJob = earlyJobEnds.get(nid);
+              if (earlyJob) {
+                earlyJobEnds.delete(nid);
+                if (Date.now() - earlyJob.at <= 2 * 60_000) {
+                  const settledSt = settleFromJobEvent(d, d.getTask(id), earlyJob.status, earlyJob.detail);
+                  if (settledSt) t.status = settledSt;
+                }
+              }
+            } else {
+              t.status = curTask.status;
+            }
           } catch (e) {
             const errSummary = `start 失败: ${String(e).slice(0, 200)}`;
             d.updateTaskFields(id, { status: 'failed', errorSummary: errSummary, updatedAt: Date.now(), completedAt: Date.now() });
@@ -1425,7 +1537,7 @@ export function apply(ctx, config) {
         if (sweptJobs) log(`job 探活：${sweptJobs} 条已按原生状态补账`);
         const visible = (t) => {
           if (!caller) return true;
-          const owner = t.ownerSessionId ? String(t.ownerSessionId) : null;
+          const owner = realOwner(t.ownerSessionId);
           return !owner || owner === caller;
         };
         // 活动任务走 listActive（索引），终态按「最近 50 条」直接取窗口。
@@ -1481,6 +1593,7 @@ export function apply(ctx, config) {
         properties: {
           taskId: { type: 'string' },
         },
+        required: ['taskId'],
       },
       output: textOut(),
       async execute(args, exec) {
@@ -1546,7 +1659,7 @@ export function apply(ctx, config) {
         if (t.status === 'cancel_requested') lines.push('状态：取消已请求，等原生执行器确认后落 cancelled（A07 两态分离）');
         if (t.deadlineAt && Date.now() > t.deadlineAt && ACTIVE.has(t.status)) lines.push('注意：已过 deadline，等结算或超时清理');
         // 最近事件流水（任务书 4.1）：给查询一个可追的轨迹
-        const evs = d.listEvents(tid, 200).slice(-5);
+        const evs = d.listRecentEvents(tid, 5);
         if (evs.length) {
           lines.push('最近事件：');
           for (const e of evs) lines.push(`  ${new Date(e.createdAt).toLocaleTimeString()} [${e.eventType}] ${e.payload?.note ?? ''}`);
@@ -1592,6 +1705,7 @@ export function apply(ctx, config) {
           agentId: { type: 'string', description: 'subagent 工具返回的子代理 id' },
           sessionId: { type: 'string', description: '子代理会话 id（原生返回值）' },
         },
+        required: ['taskId', 'agentId'],
       },
       output: textOut(),
       async execute(args, exec) {
@@ -1599,6 +1713,10 @@ export function apply(ctx, config) {
         const tid = String(args?.taskId ?? '');
         const row = d.getTask(tid);
         if (!row) return { ok: false, text: `任务不存在：${args?.taskId}` };
+        // 归属校验（0.2.1，审计 P0-3 回归项）：必须在校验任务类型/终态之前执行，
+        // 防止通过不同错误文案探测他人任务的 type 或 status。
+        const own = ownedBy(row, exec);
+        if (!own.ok) return { ok: false, text: `任务不存在：${args?.taskId}` };
         if (row.type !== 'subagent') return { ok: false, text: '只有 subagent 类型需要登记委派' };
         // 终态不可逆（2026-11-27 审计 P1-5 ②）：以前对已 succeeded/failed/cancelled/lost
         // 的任务再调一次，会把它直接改回 running，同时留着旧的 completed_at ——
@@ -1606,12 +1724,6 @@ export function apply(ctx, config) {
         if (TERMINAL.has(row.status)) {
           return { ok: false, text: `任务已终态（${row.status}），不能再登记委派。要续跑请新建任务。` };
         }
-        // 归属校验（0.2.1，审计 P0-3 回归项）：0.2.0 漏了这一条。
-        // 后果比看起来严重：任何会话只要知道 taskId，就能把**别人的**任务绑到自己的
-        // 子代理上，而绑定后的 pending 补投会把别人排队的指令原样投进我的 agent
-        // —— 等于跨会话窃取指令。所有读写台账的工具都必须过这一关。
-        const own = ownedBy(row, exec);
-        if (!own.ok) return { ok: false, text: `任务不存在：${args?.taskId}` };
         const agentName = String(args?.agentId ?? '').trim();
         if (!agentName) return { ok: false, text: 'agentId 不能为空（原生 subagent 工具返回的 agent 名）' };
         // 禁止对已绑定的活动任务二次覆盖登记（0.2.3，Gemini 补丁采纳）。
@@ -1661,21 +1773,36 @@ export function apply(ctx, config) {
             };
           }
         }
-        // queued → starting → running（V1.1 表 3：不再直达）
-        const from = row.status;
-        if (from === 'queued') d.updateTaskFields(tid, { status: 'starting', updatedAt: Date.now() });
-        d.updateTaskFields(tid, {
-          status: 'running',
-          nativeId: agentName,
-          nativeSessionId: realSid ?? null,
-          currentStage: 'delegated',
-          updatedAt: Date.now(),
-        });
-        emitEvent(
-          null, tid, 'task.started', 'coordinator',
-          `delegated → agent ${agentName}${realSid ? ` session ${realSid}` : '（session 未解析）'}`,
-        );
-        log(`委派登记：${tid} → agent ${agentName} session=${realSid ?? '未解析'}`);
+        // await resolveSubagentBinding 期间可能发生取消/超时/结算，重读台账校验当前状态。
+        const freshRow = d.getTask(tid);
+        if (!freshRow || TERMINAL.has(freshRow.status)) {
+          return { ok: false, text: `任务在绑定期间已终态（${freshRow?.status ?? '不存在'}），取消本次绑定。` };
+        }
+        const wasCancelRequested = freshRow.status === 'cancel_requested';
+        if (wasCancelRequested) {
+          // 对 cancel_requested 仅回填 nativeSessionId，绝不改回 running 或补投 pending。
+          d.updateTaskFields(tid, {
+            nativeId: agentName,
+            nativeSessionId: realSid ?? null,
+            updatedAt: Date.now(),
+          });
+        } else {
+          // queued → starting → running（V1.1 表 3：不再直达）
+          const from = freshRow.status;
+          if (from === 'queued') d.updateTaskFields(tid, { status: 'starting', updatedAt: Date.now() });
+          d.updateTaskFields(tid, {
+            status: 'running',
+            nativeId: agentName,
+            nativeSessionId: realSid ?? null,
+            currentStage: 'delegated',
+            updatedAt: Date.now(),
+          });
+          emitEvent(
+            null, tid, 'task.started', 'coordinator',
+            `delegated → agent ${agentName}${realSid ? ` session ${realSid}` : '（session 未解析）'}`,
+          );
+        }
+        log(`委派登记：${tid} → agent ${agentName} session=${realSid ?? '未解析'}${wasCancelRequested ? '（保持 cancel_requested）' : ''}`);
 
         // ---- 回放「早到的结算」（0.2.2，审计 P2-3）----
         // 子代理可能在登记之前就跑完了：那一刻 task_register_delegation 还没写 nativeSessionId，
@@ -1687,16 +1814,20 @@ export function apply(ctx, config) {
         if (realSid) {
           const early = earlyEnds.get(String(realSid));
           if (early) {
-            earlyEnds.delete(String(realSid));
-            // 重读一次拿最新行（上面的 updateTaskFields 刚写过）
-            const fresh = d.getTask(tid);
-            const rawReason = String(
-              early.info?.stopReason ?? early.info?.status ?? early.info?.reason ?? early.info?.outcome ?? '',
-            );
-            const st = settleFromSubagentEnd(d, toTaskHandle(fresh), rawReason);
-            replayText = `\n注意：这个子代理在登记之前就已经结束了（subagent/end 早到），`
-              + `已按早到的结束事件直接落 ${st}。`;
-            log(`早到结算回放：${tid} → ${st}`);
+            if (Date.now() - early.at > 10 * 60_000) {
+              earlyEnds.delete(String(realSid));
+            } else {
+              // 重读一次拿最新行（上面的 updateTaskFields 刚写过）
+              // 注：不在此处 delete earlyEnds，以支持同会话共享同一个已结束子代理的多条任务都能回放。
+              const fresh = d.getTask(tid);
+              const rawReason = String(
+                early.info?.stopReason ?? early.info?.status ?? early.info?.reason ?? early.info?.outcome ?? '',
+              );
+              const st = settleFromSubagentEnd(d, toTaskHandle(fresh), rawReason, { skipScrubPending: true });
+              replayText = `\n注意：这个子代理在登记之前就已经结束了（subagent/end 早到），`
+                + `已按早到的结束事件直接落 ${st}。`;
+              log(`早到结算回放：${tid} → ${st}`);
+            }
           }
         }
 
@@ -1714,16 +1845,21 @@ export function apply(ctx, config) {
         try {
           const pend = d.listPendingMessages(tid);
           if (pend.length) {
-            if (replayText) {
+            if (replayText || wasCancelRequested) {
+              const cancelNote = replayText
+                ? '任务在绑定前已结束（subagent/end 早到），取消待补投指令'
+                : '任务处于 cancel_requested，取消待补投指令';
               for (const m of pend) {
                 d.updateMessage(m.messageId, {
                   status: 'cancelled',
                   content: redactSecrets(m.content).slice(0, 16000),
-                  reason: '任务在绑定前已结束（subagent/end 早到），取消待补投指令',
+                  reason: cancelNote,
                 });
-                emitEvent(null, tid, 'task.message_cancelled', 'coordinator', `早到结算取消补投 ${m.messageId}`);
+                emitEvent(null, tid, 'task.message_cancelled', 'coordinator', `${replayText ? '早到结算' : '取消中'}取消补投 ${m.messageId}`);
               }
-              flushLines.push(`  任务绑定前已结束，已取消 ${pend.length} 条绑定前排队的待补投指令（未唤醒已结束的子代理）。`);
+              flushLines.push(replayText
+                ? `  任务绑定前已结束，已取消 ${pend.length} 条绑定前排队的待补投指令（未唤醒已结束的子代理）。`
+                : `  任务已请求取消，已取消 ${pend.length} 条绑定前排队的待补投指令。`);
             } else {
               // 0.2.4：只有拿到真 sessionId 才查句柄，不再拿 agentName 去碰按 sessionId 索引的注册表
               const ag = realSid ? getAgentHandle(ctx, { nativeId: agentName, nativeSessionId: realSid }) : undefined;
@@ -1779,7 +1915,9 @@ export function apply(ctx, config) {
         // 不能嘴上说「任务进入 running」而库里已经是 succeeded（那是最典型的假汇报）。
         const head = replayText
           ? `已绑定：task ${tid} ↔ agent ${agentName}。`
-          : `已绑定：task ${tid} ↔ agent ${agentName}，任务进入 running。`;
+          : wasCancelRequested
+            ? `已回填会话：task ${tid} ↔ agent ${agentName}，任务仍处于 cancel_requested。`
+            : `已绑定：task ${tid} ↔ agent ${agentName}，任务进入 running。`;
         return { ok: true, text: `${head}\n${tail}${flushText}${replayText}` };
       },
     }),
@@ -1799,6 +1937,7 @@ export function apply(ctx, config) {
           idempotencyKey: { type: 'string', description: '幂等键：同键重复提交只投一次（任务书 11.1）' },
           mode: { type: 'string', enum: ['next-turn', 'next-step'], description: 'next-turn 常规追加；next-step 紧急修正' },
         },
+        required: ['taskId', 'content'],
       },
       output: textOut(),
       async execute(args, exec) {
@@ -1813,6 +1952,9 @@ export function apply(ctx, config) {
         // followup 会把它唤醒跑新一轮，而台账停在 succeeded，两边对不上。
         if (TERMINAL.has(row.status)) {
           return { ok: false, text: `任务已终态（${row.status}），不再投递指令。要续跑请新建任务。` };
+        }
+        if (row.status === 'cancel_requested') {
+          return { ok: false, text: `任务正在取消中（cancel_requested），不再投递新指令。` };
         }
         const content = String(args?.content ?? '');
         if (!content.trim()) return { ok: false, text: '指令内容为空' };
@@ -1963,9 +2105,19 @@ export function apply(ctx, config) {
             content: [{ type: 'text', text: content }],
             source: { kind: 'user' },
           };
-          if (mode === 'next-step' && typeof ag.steer === 'function') ag.steer(message);
-          else if (typeof ag.followup === 'function') ag.followup(message);
-          else throw new Error('这个 agent 没有 followup/steer');
+          let actualMode = mode;
+          let degradedFromStep = false;
+          if (mode === 'next-step' && typeof ag.steer === 'function') {
+            ag.steer(message);
+          } else if (typeof ag.followup === 'function') {
+            if (mode === 'next-step') {
+              actualMode = 'next-turn';
+              degradedFromStep = true;
+            }
+            ag.followup(message);
+          } else {
+            throw new Error('这个 agent 没有 followup/steer');
+          }
           mustPurge();
           d.insertMessage({
             messageId: mid,
@@ -1974,13 +2126,14 @@ export function apply(ctx, config) {
             content: safeContent.slice(0, 500),
             idempotencyKey: checkKey,
             status: 'delivered',
-            channel: mode === 'next-step' ? 'agent-inbox-next-step' : 'agent-inbox-next-turn',
+            channel: actualMode === 'next-step' ? 'agent-inbox-next-step' : 'agent-inbox-next-turn',
             createdAt: Date.now(),
             deliveredAt: Date.now(),
           });
-          emitEvent(null, tid, 'task.message_appended', 'model', `delivered(${mode}): ${safeContent.slice(0, 80)}`);
+          emitEvent(null, tid, 'task.message_appended', 'model', `delivered(${actualMode}): ${safeContent.slice(0, 80)}`);
           const sid = t.nativeSessionId || t.nativeId;
-          return { ok: true, text: `已投递到 agent ${t.nativeId}${t.nativeSessionId ? `（会话 ${sid}）` : ''}（${mid}，mode=${mode}）。busy 时进收件箱，下一可接收时机处理，不打断当前工具调用。` };
+          const modeNote = degradedFromStep ? 'mode=next-turn（agent 无 steer，已降级为 followup）' : `mode=${actualMode}`;
+          return { ok: true, text: `已投递到 agent ${t.nativeId}${t.nativeSessionId ? `（会话 ${sid}）` : ''}（${mid}，${modeNote}）。busy 时进收件箱，下一可接收时机处理，不打断当前工具调用。` };
         } catch (e) {
           mustPurge();
           d.insertMessage({
@@ -2013,6 +2166,7 @@ export function apply(ctx, config) {
           taskId: { type: 'string' },
           reason: { type: 'string' },
         },
+        required: ['taskId'],
       },
       output: textOut(),
       async execute(args, exec) {
@@ -2045,12 +2199,20 @@ export function apply(ctx, config) {
         let jobKillCaller = undefined;
         let jobKillReceipt = undefined;
         let jobKillCalled = false;
+        let preMarkedCancelRequested = false;
+        const preMarkCancelRequested = () => {
+          if (preMarkedCancelRequested) return;
+          d.updateTaskFields(tid, { status: 'cancel_requested', currentStage: 'cancelling', errorSummary: reason, updatedAt: Date.now() });
+          preMarkedCancelRequested = true;
+        };
         try {
           if (t.type === 'job' && ctx.jobs?.kill) {
             // caller 必须是**真实的调用者**，不能用台账里的 ownerSessionId 冒充 ——
             // 0.2.4：与 ownedBy「拿不到 caller 放行但不冒充」以及 task_describe 一致，
             // 绝不再回退 own.owner 穿透 0.2.2 assertAccess 围栏。
             jobKillCaller = own.caller ?? undefined;
+            // 先落 cancel_requested 再调原生 kill：防止同步 settled 回调看不到 cancel_requested 导致 A07 失效。
+            preMarkCancelRequested();
             // 0.2.4：读取 DSH 原生 jobs.kill 的回执（'requested' | 'already-finished' | ...），
             // 不再忽略回执直接把还在 stopping 的后台作业写成「已取消」。
             jobKillReceipt = ctx.jobs.kill(t.nativeId, jobKillCaller, reason);
@@ -2084,19 +2246,13 @@ export function apply(ctx, config) {
               nativeOk = `探活失败（${String(probeErr?.message ?? probeErr).slice(0, 80)}），未能确认原生状态`;
             } else if (ag && typeof ag.cancel === 'function') {
               // keepInbox: false（0.2.3，Gemini 补丁采纳）。
-              // 0.2.2 传的是 true —— 那是「暂停」语义：队列留着，之后还能继续。
-              // 而 task_cancel 是**取消**：用户说不干了，就不该把排队中的指令留着。
-              // 这个区别在真机上不一定看得出（多数 agent 取消后不会再消费队列），
-              // 但语义必须对：留队列 = 未来可能被 followup 唤醒继续跑。
+              // 先清理 pending 并落 cancel_requested，防止 ag.cancel 同步触发 subagent/end / agent/disposed 时状态错判或被后续覆盖。
+              scrubPendingOnCancel();
+              preMarkCancelRequested();
               ag.cancel({ kind: 'user' }, { keepInbox: false });
               nativeOk = 'agent.cancel';
             } else if (ag) {
               // agent 句柄没暴露 cancel → 退到 subagents.interruptByParent（0.2.3 补）。
-              // 这个方法是 cordis inspect 实测存在的，签名：
-              //   interruptByParent(childSessionId, parentSessionId, mode: 'continuable')
-              // 本机 0.2.1-rc.4 上 mode 只有 'continuable' 一个取值，所以照传。
-              // 注意它是同步返回 receipt 的，不是 async —— 但 await 一个非 Promise 也无害，
-              // 而另一版要是改成 async 也照样能用，所以这里统一 await。
               const subSvc = (() => {
                 // 0.2.6：strict=false，理由同 svc()——subagents 不在 inject 里，
                 // fiber 可能未 ACTIVE，strict 查询会误报「没有这个服务」。
@@ -2106,6 +2262,8 @@ export function apply(ctx, config) {
                 } catch { return undefined; }
               })();
               if (typeof subSvc?.interruptByParent === 'function') {
+                scrubPendingOnCancel();
+                preMarkCancelRequested();
                 try {
                   await subSvc.interruptByParent(
                     t.nativeSessionId,
@@ -2211,7 +2369,7 @@ export function apply(ctx, config) {
               if (probed && view) {
                 const vt = mapJobTerm(view.status);
                 if (vt) {
-                  settledTerminal = vt;
+                  settledTerminal = vt === 'failed' ? 'cancelled' : vt;
                   settledDetail = view.detail;
                 } else {
                   // 原生仍明确报 running / stopping：不能谎报已取消
@@ -2229,8 +2387,8 @@ export function apply(ctx, config) {
               d.updateTaskFields(tid, {
                 status: settledTerminal,
                 currentStage: settledTerminal === 'cancelled' ? 'cancelled' : 'settled',
-                resultSummary: settledTerminal === 'succeeded' ? String(settledDetail ?? '作业已结束').slice(0, 300) : undefined,
-                errorSummary: settledTerminal !== 'succeeded' ? String(settledDetail ?? reason).slice(0, 300) : undefined,
+                resultSummary: settledTerminal === 'succeeded' ? redactSecrets(String(settledDetail ?? '作业已结束')).slice(0, 300) : undefined,
+                errorSummary: settledTerminal !== 'succeeded' ? redactSecrets(String(settledDetail ?? reason)).slice(0, 300) : undefined,
                 updatedAt: Date.now(),
                 completedAt: Date.now(),
               });
@@ -2239,20 +2397,30 @@ export function apply(ctx, config) {
                 tid,
                 settledTerminal === 'succeeded' ? 'task.succeeded' : settledTerminal === 'failed' ? 'task.failed' : 'task.cancelled',
                 'user',
-                settledTerminal === 'cancelled' ? reason : String(settledDetail ?? settledTerminal).slice(0, 200),
+                settledTerminal === 'cancelled' ? reason : redactSecrets(String(settledDetail ?? settledTerminal)).slice(0, 200),
               );
               settleNotification(null, { id: tid, status: settledTerminal });
               t.status = settledTerminal;
             } else {
-              d.updateTaskFields(tid, { status: 'cancel_requested', currentStage: 'cancelling', errorSummary: reason, updatedAt: Date.now() });
+              if (!preMarkedCancelRequested) {
+                d.updateTaskFields(tid, { status: 'cancel_requested', currentStage: 'cancelling', errorSummary: reason, updatedAt: Date.now() });
+              }
               emitEvent(null, tid, 'task.cancel_requested', 'user', `${reason}（native: ${nativeOk ?? 'jobs.kill'}）`);
               t.status = 'cancel_requested';
             }
           }
         } else {
-          d.updateTaskFields(tid, { status: 'cancel_requested', currentStage: 'cancelling', errorSummary: reason, updatedAt: Date.now() });
-          emitEvent(null, tid, 'task.cancel_requested', 'user', `${reason}（native: ${nativeOk ?? '未绑定执行单元'}）`);
-          t.status = 'cancel_requested';
+          // 同步/异步取消调用期间可能已被 subagent/end 或 agent/disposed 结算，重读台账防回滚。
+          const cur = d.getTask(tid);
+          if (cur && TERMINAL.has(cur.status)) {
+            t.status = cur.status;
+          } else {
+            if (!preMarkedCancelRequested) {
+              d.updateTaskFields(tid, { status: 'cancel_requested', currentStage: 'cancelling', errorSummary: reason, updatedAt: Date.now() });
+            }
+            emitEvent(null, tid, 'task.cancel_requested', 'user', `${reason}（native: ${nativeOk ?? '未绑定执行单元'}）`);
+            t.status = 'cancel_requested';
+          }
         }
         log(`取消：${tid}（${nativeOk} → ${t.status}）`);
         const stateWord = t.status === 'cancelled'
@@ -2614,7 +2782,7 @@ export function apply(ctx, config) {
   // 为什么必须共用：如果回放单独写一份，两份的 stopReason 映射迟早会漂开，
   // 而这条映射是「假成功/假失败」的分界线。
   // -------------------------------------------------------------------------
-  function settleFromSubagentEnd(d, t, raw) {
+  function settleFromSubagentEnd(d, t, raw, opts = {}) {
     // A07 会合规则：cancel_requested 状态下收到原生结束事件，无论 stopReason 是什么
     // （常见 aborted/aborted:true，不含 cancel 字样），都落 cancelled——
     // 协调器自己请求过取消，结束就是确认，事实链完整。
@@ -2645,6 +2813,9 @@ export function apply(ctx, config) {
     const failed = !cancelled && looksBad;
     const status = cancelled ? 'cancelled' : failed ? 'failed' : 'succeeded';
     const unknownReason = !cancelled && !looksOk && !looksBad;
+    if (!opts?.skipScrubPending) {
+      scrubPendingMessages(d, t.id, '任务已结束，清理待补投指令');
+    }
     d.updateTaskFields(t.id, {
       status,
       currentStage: 'settled',
@@ -2688,8 +2859,8 @@ export function apply(ctx, config) {
       // 不再拉全表前 500 条内存 .find()。原因有两层：
       //   1. 任务累积超 500 条后，活动任务掉出窗口 → 事件到了也匹配不上，结算永久丢失（审计 P1-4）；
       //   2. 旧写法会命中已终态的历史记录然后提前 return，漏掉真正活跃的那条。
-      const t = d.findActiveByNative(sid, [...ACTIVE], 'subagent');
-      if (!t) {
+      const tasks = d.findAllActiveByNative(sid, [...ACTIVE], 'subagent');
+      if (!tasks.length) {
         // Mode B 秒结竞态（0.2.2，审计 P2-3）：
         // 子代理可能在前台还没来得及调 task_register_delegation 之前就跑完了 ——
         // 事件先到、绑定后到。以前这里直接 return，事件被丢掉，
@@ -2723,7 +2894,9 @@ export function apply(ctx, config) {
       }
       // 结束原因：宿主只给 stopReason；其余几个兜底是历史/其他版本的字段名。
       const raw = String(info?.stopReason ?? info?.status ?? info?.reason ?? info?.outcome ?? '');
-      settleFromSubagentEnd(d, t, raw);
+      for (const t of tasks) {
+        settleFromSubagentEnd(d, t, raw);
+      }
     });
     if (typeof offEnd === 'function') disposers.push(offEnd);
     log('已订阅 subagent/end');
@@ -2759,9 +2932,9 @@ export function apply(ctx, config) {
       const sid = payload?.agent?.id;
       if (!sid) return;
       const d = db();
-      let t = null;
+      let tasks = [];
       try {
-        t = d.findActiveByNative(String(sid), [...ACTIVE], 'subagent');
+        tasks = d.findAllActiveByNative(String(sid), [...ACTIVE], 'subagent');
       } catch (e) {
         log(`agent/disposed 查台账失败（不阻塞）：${String(e?.message ?? e).slice(0, 120)}`);
         return;
@@ -2769,28 +2942,31 @@ export function apply(ctx, config) {
       // 没匹配上就安静走开：可能不是本插件管的子代理，或从没绑定过。
       // 这里不写 earlyEnds —— 那是给 subagent/end 的秒结竞态用的；
       // disposal 之后不会再有绑定，缓存没意义。
-      if (!t) return;
+      if (!tasks.length) return;
 
-      const wasCancel = t.status === 'cancel_requested';
-      const terminal = wasCancel ? 'cancelled' : 'lost';
-      const why = wasCancel
-        ? 'agent/disposed：协调器请求过取消，销毁即确认'
-        : 'agent/disposed：原生已销毁但没收到 subagent/end';
+      for (const t of tasks) {
+        const wasCancel = t.status === 'cancel_requested';
+        const terminal = wasCancel ? 'cancelled' : 'lost';
+        const why = wasCancel
+          ? 'agent/disposed：协调器请求过取消，销毁即确认'
+          : 'agent/disposed：原生已销毁但没收到 subagent/end';
 
-      d.updateTaskFields(t.id, {
-        status: terminal,
-        currentStage: 'settled',
-        errorSummary: terminal === 'cancelled'
-          ? (t.errorSummary ?? why)
-          : why,
-        updatedAt: Date.now(),
-        completedAt: Date.now(),
-      });
-      emitEvent(null, t.id, terminal === 'cancelled' ? 'task.cancelled' : 'task.lost', 'executor', why);
-      // agent/disposed 没有原生通知通道（不像 subagent/end 会自己回到前台），
-      // 所以这里必须自己投一条，否则用户永远不知道任务结束了。
-      settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title, errorSummary: why }, { selfProduced: true });
-      log(`结算（agent/disposed）：${t.id} → ${terminal}`);
+        scrubPendingMessages(d, t.id, '子代理已销毁，清理待补投指令');
+        d.updateTaskFields(t.id, {
+          status: terminal,
+          currentStage: 'settled',
+          errorSummary: terminal === 'cancelled'
+            ? (t.errorSummary ?? why)
+            : why,
+          updatedAt: Date.now(),
+          completedAt: Date.now(),
+        });
+        emitEvent(null, t.id, terminal === 'cancelled' ? 'task.cancelled' : 'task.lost', 'executor', why);
+        // agent/disposed 没有原生通知通道（不像 subagent/end 会自己回到前台），
+        // 所以这里必须自己投一条，否则用户永远不知道任务结束了。
+        settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title, errorSummary: why }, { selfProduced: true });
+        log(`结算（agent/disposed）：${t.id} → ${terminal}`);
+      }
     });
     if (typeof offDisposed === 'function') disposers.push(offDisposed);
     log('已订阅 agent/disposed');
@@ -2799,6 +2975,30 @@ export function apply(ctx, config) {
   }
 
 
+  function settleFromJobEvent(d, t, st, detail) {
+    if (!t || !ACTIVE.has(t.status)) return null;
+    const terminal =
+      t.status === 'cancel_requested' ? 'cancelled' :
+      st === 'completed' ? 'succeeded' :
+      st === 'failed' ? 'failed' :
+      st === 'killed' ? 'cancelled' : null;
+    if (!terminal) return null;
+    d.updateTaskFields(t.id, {
+      status: terminal,
+      currentStage: 'settled',
+      // 0.2.6 补：任务摘要落库要脱敏（detail 是命令输出摘要，可能含密钥）
+      resultSummary: terminal === 'succeeded' ? redactSecrets(String(detail ?? '作业正常结束')).slice(0, 300) : undefined,
+      errorSummary: terminal !== 'succeeded' ? redactSecrets(String(detail ?? terminal)).slice(0, 300) : undefined,
+      updatedAt: Date.now(),
+      completedAt: Date.now(),
+    });
+    emitEvent(null, t.id, terminal === 'succeeded' ? 'task.succeeded' : terminal === 'failed' ? 'task.failed' : 'task.cancelled', 'executor', redactSecrets(String(detail ?? '')).slice(0, 200));
+    // 0.2.4：原生 jobs settled 事件本身就会回到前台，与 subagent/end 保持一致，不再传 selfProduced: true 重复投递 followup。
+    settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title });
+    log(`结算：${t.id} → ${terminal}`);
+    return terminal;
+  }
+
   // 结算通知投递（V5）：ctx.jobs 结算订阅，回收终态并带通知账。
   try {
     // 契约：events.subscribe({ owner } | { owners:'all'|'scope' }, listener) -> disposer
@@ -2806,41 +3006,28 @@ export function apply(ctx, config) {
       const off = ctx.jobs.events.subscribe({ owners: 'all' }, (ev) => {
         if (!ev || ev.type !== 'settled') return;
         const jobId = ev.job?.id;
+        if (!jobId) return;
         const st = String(ev.job?.status ?? '');
         const detail = ev.job?.detail;
         const d = db();
         // 同样走索引定向查询（0.2.0）：只按 nativeId 找活动 job，
         // 不再拉全表 500 条 —— 超窗口后结算事件会被永久丢弃（审计 P1-4）。
         const t = d.findActiveByNative(String(jobId), [...ACTIVE], 'job');
-        if (!t || !ACTIVE.has(t.status)) return;
-        const terminal =
-          // 0.2.10（装机反馈 Bug 2，第二层）：A07 会合规则的 job 版本。
-          //
-          // subagent 那边早有这条（settleFromSubagentEnd: `t.status === 'cancel_requested' || ...`），
-          // job 这边一直缺 —— 于是「用户主动取消」被记成「作业失败」。
-          //
-          // 两层修：producer 端已经尽力报 'killed'（见 run() 里的 cancelMarker），
-          // 但宿主版本不同、或 kill 的原生实现变化时，仍可能只给 failed/exit 1。
-          // 所以这里再按台账事实折一次：我们请求过取消，结束就是确认。
-          // 事实链完整，不算编造 —— errorSummary 里照样保留原始 detail（退出码）。
-          t.status === 'cancel_requested' ? 'cancelled' :
-          st === 'completed' ? 'succeeded' :
-          st === 'failed' ? 'failed' :
-          st === 'killed' ? 'cancelled' : null;
-        if (!terminal) return;
-        d.updateTaskFields(t.id, {
-          status: terminal,
-          currentStage: 'settled',
-          // 0.2.6 补：同上一处，任务摘要落库要脱敏（detail 是命令输出摘要，可能含密钥）
-          resultSummary: terminal === 'succeeded' ? redactSecrets(String(detail ?? '作业正常结束')).slice(0, 300) : undefined,
-          errorSummary: terminal !== 'succeeded' ? redactSecrets(String(detail ?? terminal)).slice(0, 300) : undefined,
-          updatedAt: Date.now(),
-          completedAt: Date.now(),
-        });
-        emitEvent(null, t.id, terminal === 'succeeded' ? 'task.succeeded' : terminal === 'failed' ? 'task.failed' : 'task.cancelled', 'executor', String(detail ?? '').slice(0, 200));
-        // 0.2.4：原生 jobs settled 事件本身就会回到前台，与 subagent/end 保持一致，不再传 selfProduced: true 重复投递 followup。
-        settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title });
-        log(`结算：${t.id} → ${terminal}`);
+        if (!t || !ACTIVE.has(t.status)) {
+          // 可能是 registry.start 同步触发的 settled（nativeId 尚未写回台账）：短时缓存等待 task_create 回放。
+          const nowTs = Date.now();
+          earlyJobEnds.set(String(jobId), { at: nowTs, status: st, detail });
+          for (const [k, v] of earlyJobEnds) {
+            if (nowTs - v.at > 2 * 60_000) earlyJobEnds.delete(k);
+          }
+          while (earlyJobEnds.size > 100) {
+            const oldest = earlyJobEnds.keys().next().value;
+            if (oldest === undefined) break;
+            earlyJobEnds.delete(oldest);
+          }
+          return;
+        }
+        settleFromJobEvent(d, t, st, detail);
       });
       if (typeof off === 'function') disposers.push(off);
       log('结算订阅已挂（onSettled）');
@@ -2871,13 +3058,43 @@ export function apply(ctx, config) {
         // deadline 落在 labels.deadlineAt（建任务时写入）
         const dl = Number(t.labels?.deadlineAt ?? 0);
         if (!dl || now <= dl) continue;
-        // 迟到的任务在跑（比如 24 小时没停的构建）：请求取消，不直接标失败——
-        // 事实还没核实（执行器可能正好在收尾），等原生结算来落终态。
-        try {
-          if (t.type === 'job' && t.nativeId && ctx.jobs?.kill) {
-            ctx.jobs.kill(t.nativeId, t.ownerSessionId ?? undefined, 'deadline 超时，协调器请求取消');
+        // 迟到的任务在跑（比如 24 小时没停的构建）：先落 cancel_requested 再调原生取消，
+        // 避免原生同步回调先结算后被后面的 updateTaskFields 覆写回 cancel_requested。
+        if (t.type === 'job') {
+          if (!t.nativeId) {
+            if (t.status === 'cancel_requested') {
+              const errMsg = `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），且缺少原生 jobId`;
+              d.updateTaskFields(t.id, {
+                status: 'lost',
+                currentStage: 'deadline-exceeded',
+                errorSummary: errMsg,
+                updatedAt: Date.now(),
+                completedAt: Date.now(),
+              });
+              emitEvent(null, t.id, 'task.lost', 'coordinator', 'deadline 超时 + 无 nativeId');
+              settleNotification(null, { id: t.id, status: 'lost', ownerSessionId: t.ownerSessionId, title: t.title, errorSummary: errMsg }, { selfProduced: true });
+              changed += 1;
+              continue;
+            }
+          } else {
+            if (t.status !== 'cancel_requested') {
+              d.updateTaskFields(t.id, {
+                status: 'cancel_requested',
+                currentStage: 'deadline-exceeded',
+                errorSummary: `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），已请求取消，等执行器确认`,
+                updatedAt: Date.now(),
+              });
+              emitEvent(null, t.id, 'task.cancel_requested', 'coordinator', 'deadline 超时');
+              changed += 1;
+            }
+            try {
+              if (ctx.jobs?.kill) {
+                ctx.jobs.kill(t.nativeId, t.ownerSessionId ?? undefined, 'deadline 超时，协调器请求取消');
+              }
+            } catch { /* 原生已死也无妨，结算/对账会收 */ }
+            continue;
           }
-        } catch { /* 原生已死也无妨，结算/对账会收 */ }
+        }
 
         // subagent 没有可调的 kill：请求取消之后要等 subagent/end，
         // 而那个 agent 可能早就没了 —— 那样会永远卡在 cancel_requested（issue #1 A4）。
@@ -2891,6 +3108,7 @@ export function apply(ctx, config) {
           } catch { gone = false; /* 探不动就别下结论 */ }
           if (gone) {
             const errMsg = `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），且原生 subagent 已不在`;
+            scrubPendingMessages(d, t.id, '任务超时失联，清理待补投指令');
             d.updateTaskFields(t.id, {
               status: 'lost',
               currentStage: 'deadline-exceeded',
@@ -2905,17 +3123,6 @@ export function apply(ctx, config) {
           }
           // 补丁 D（0.2.11）：原生还活着 —— 之前这里什么都不做，只等一个可能不会来的
           // subagent/end，任务就一直卡在 cancel_requested（issue #1 A4 的真形态）。
-          //
-          // 现在补一次真取消。**必须是 keepInbox: false**：
-          //   · cancel 走 agent-loop:815-821，keepInbox=false 时无条件 inbox.clear()
-          //   · clear → splice → mutate(discardRemoved=true) → emit 'agent/inbox/discarded'
-          //     （agent-loop:93-96 / 159-161 / 205）
-          //   · subagent 在 1860-1862 订阅了这个事件 → wakeSettlement → wake(activation)
-          //     → poke.resolve() → settlementState 被重算 → 判 ready → 发 subagent/end
-          // 用 true 就退回「等 poke」的死等（interruptByParent 走的正是这条）。
-          //
-          // 副作用要如实记：排队的 task_append_message 会一起被清掉，
-          // 所以 errMsg 里带丢弃条数，避免用户以为指令送到了。
           if (t.status !== 'cancel_requested') {
             try {
               // 排队中（未投递）的指令条数：cancel(keepInbox:false) 会把它们一起清掉，
@@ -2927,9 +3134,10 @@ export function apply(ctx, config) {
                 } catch { return 0; }
               })();
               if (typeof handle?.cancel === 'function') {
-                handle.cancel({ kind: 'user' }, { keepInbox: false });
                 const errMsg = `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），已下发真取消（keepInbox=false）`
                   + (pendingCount > 0 ? `，丢弃 ${pendingCount} 条未投递指令` : '');
+                // 先写 cancel_requested + 清 pending，再调 handle.cancel，防止同步触发 subagent/end 后被覆写。
+                scrubPendingMessages(d, t.id, '任务超时取消，清理待补投指令');
                 d.updateTaskFields(t.id, {
                   status: 'cancel_requested',
                   currentStage: 'deadline-exceeded',
@@ -2938,12 +3146,10 @@ export function apply(ctx, config) {
                 });
                 emitEvent(null, t.id, 'task.cancel_requested', 'coordinator',
                   `deadline 超时，补下发 ag.cancel(keepInbox:false)` + (pendingCount > 0 ? `，丢弃 ${pendingCount} 条` : ''));
+                handle.cancel({ kind: 'user' }, { keepInbox: false });
                 log(`超时清账：${t.id} 补下发 ag.cancel（原状态 ${t.status} → cancel_requested）`);
                 changed += 1;
-                // 必须 continue：否则会掉进下面 2967 行的通用分支，
-                // 把上面写好的 errorSummary（含「丢弃 N 条」）覆盖成笼统的「已请求取消」。
-                // 这个是实测发现的（草稿/q-e2e-timeout-cancel.mjs）：补丁 D 生效了，
-                // 但摘要被后一段覆盖，用户看不到丢弃了几条指令。
+                // 必须 continue：否则会掉进下面的通用分支。
                 continue;
               }
             } catch (e) {
@@ -2958,6 +3164,7 @@ export function apply(ctx, config) {
           const errMsg = !t.nativeId
             ? `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），且从未绑定原生 subagent`
             : `已超 deadline（${LIMITS_READ().timeoutMinutes} 分钟），未解析出会话 id 且取消未获原生确认`;
+          scrubPendingMessages(d, t.id, '任务超时失联，清理待补投指令');
           d.updateTaskFields(t.id, {
             status: 'lost',
             currentStage: 'deadline-exceeded',
@@ -2971,7 +3178,8 @@ export function apply(ctx, config) {
           continue;
         }
 
-        if (t.status !== 'cancel_requested') {
+        const latest = d.getTask(t.id);
+        if (latest && !TERMINAL.has(latest.status) && latest.status !== 'cancel_requested') {
           d.updateTaskFields(t.id, {
             status: 'cancel_requested',
             currentStage: 'deadline-exceeded',
@@ -3030,22 +3238,27 @@ export function apply(ctx, config) {
     // 以前 dispose() 只摘订阅和定时器，_sqlite 一直攥着句柄：
     // 插件重载会累积连接、-wal 永不 checkpoint、Windows 上库文件还被锁住。
     // 0.2.4：卸载时兑现模块顶部注释，清掉 ACTIVE_CTX / ACTIVE_PROFILE_HINT / ACTIVE_DB_PATH 与内存态缓存，不留悬挂引用。
-    if (ACTIVE_CTX === ctx) ACTIVE_CTX = null;
+    const isCurrentOwner = ACTIVE_CTX === ctx;
+    if (isCurrentOwner) ACTIVE_CTX = null;
     if (ACTIVE_PROFILE_HINT === PLUGIN_CFG) ACTIVE_PROFILE_HINT = null;
-    if (ACTIVE_DB_PATH === nextDbPath) ACTIVE_DB_PATH = null;
+    if (_pluginCfgRef === PLUGIN_CFG) _pluginCfgRef = null;
+    if (isCurrentOwner && ACTIVE_DB_PATH === nextDbPath) ACTIVE_DB_PATH = null;
     missStreak.clear();
     earlyEnds.clear();
-    try {
-      if (_sqlite) {
-        _sqlite.close();
-        log('台账已关闭（dispose）');
+    earlyJobEnds.clear();
+    if (isCurrentOwner) {
+      try {
+        if (_sqlite) {
+          _sqlite.close();
+          log('台账已关闭（dispose）');
+        }
+      } catch (e) {
+        log(`关库失败（不阻塞卸载）：${String(e).slice(0, 120)}`);
+      } finally {
+        _sqlite = null;
       }
-    } catch (e) {
-      log(`关库失败（不阻塞卸载）：${String(e).slice(0, 120)}`);
-    } finally {
-      _sqlite = null;
-      if (_log === log) _log = () => {};
     }
+    if (_log === log) _log = () => {};
   };
 }
 

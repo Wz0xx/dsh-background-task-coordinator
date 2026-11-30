@@ -2393,6 +2393,10 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     ['env 赋值', 'DEEPSEEK_API_KEY=sk-1234567890abcdef'],
     ['URL 密码', 'psql postgres://admin:SuperSecret123@db.host/x'],
     ['--token flag', 'mytool --token abcdef1234567890'],
+    ['无前缀 TOKEN', 'TOKEN=plainsecret123'],
+    ['无前缀 API_KEY', 'API_KEY=plainkey123'],
+    ['无前缀 PASSWORD', 'PASSWORD=abc123'],
+    ['无前缀 SECRET', 'SECRET=topsecret'],
   ];
   let caught = 0;
   for (const [, input] of catchCases) if (redact(input).includes('[REDACTED]')) caught += 1;
@@ -2410,7 +2414,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     'data=QWxhZGRpbjpvcGVuIHNlc2FtZQ==',      // 纯 base64
     '数据库口令是 海淀区123456',               // 中文语境
     'key=aa11-bb22-cc33-dd44',                // 短分段
-    'password=abc123',                        // 短密码
+    'pin=abc123',                             // 非关键词短口令
   ];
   const missed = missCases.filter((c) => redact(c) === c);
   ok('28.3 自定义/短格式确实认不出（已知边界，不是回归）',
