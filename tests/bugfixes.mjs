@@ -16,6 +16,7 @@ const savedEnv = {
   D: process.env.DSH_PROFILE_DIR,
   P: process.env.DSH_PROFILE,
   L: process.env.DSH_COORD_LIMITS,
+  Hm: process.env.DSH_HOME,
 };
 const restoreEnv = () => {
   if (savedEnv.U !== undefined) process.env.USERPROFILE = savedEnv.U; else delete process.env.USERPROFILE;
@@ -23,6 +24,7 @@ const restoreEnv = () => {
   if (savedEnv.D !== undefined) process.env.DSH_PROFILE_DIR = savedEnv.D; else delete process.env.DSH_PROFILE_DIR;
   if (savedEnv.P !== undefined) process.env.DSH_PROFILE = savedEnv.P; else delete process.env.DSH_PROFILE;
   if (savedEnv.L !== undefined) process.env.DSH_COORD_LIMITS = savedEnv.L; else delete process.env.DSH_COORD_LIMITS;
+  if (savedEnv.Hm !== undefined) process.env.DSH_HOME = savedEnv.Hm; else delete process.env.DSH_HOME;
 };
 
 // ---------------------------------------------------------------------------
@@ -32,7 +34,7 @@ const restoreEnv = () => {
 {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-shared-'));
   process.env.USERPROFILE = home; process.env.HOME = home;
-  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
 
   const R = {}, handlers = {};
   const alive = new Set(['sess-SHARE-1', 'sess-SHARE-2']);
@@ -108,7 +110,7 @@ const restoreEnv = () => {
 {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-cancel-'));
   process.env.USERPROFILE = home; process.env.HOME = home;
-  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
 
   const R = {}, handlers = {};
   let jobSub = null;
@@ -238,12 +240,62 @@ const restoreEnv = () => {
 }
 
 // ---------------------------------------------------------------------------
+// 2g. Issue #4：新宿主无 interruptByParent 时优先调 subagents.interrupt(sid, { kind:'user', parentSessionId })
+// ---------------------------------------------------------------------------
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-int-'));
+  process.env.USERPROFILE = home; process.env.HOME = home;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
+
+  const R = {}, handlers = {}, intCalls = [];
+  const ctx = mkCtx({
+    logger: { info: () => {} },
+    jobs: { start() { return 'nj'; }, get() { return { status: 'running' }; }, readAt() { return { chunks: [] }; }, kill() {}, events: { subscribe() { return () => {}; } } },
+    agents: { get(id) { return id === 'sess-INT' ? { id, status: 'running', followup() {}, steer() {} } : undefined; } },
+    workingDirectory: { ensure: async () => process.cwd() },
+    sandboxPolicy: { resolve: async () => ({ mode: 'danger-full-access' }) },
+    sandbox: { confine: async (a) => ({ argv: a }) },
+    subagents: {
+      listChildren: async () => [{ id: 'sess-INT', label: 'w', createdAt: 1 }],
+      listDescendants: async () => [{ id: 'sess-INT', label: 'w', createdAt: 1 }],
+      async interrupt(targetSessionId, authority) {
+        intCalls.push({ targetSessionId, authority });
+        handlers['subagent/end']({ id: targetSessionId, stopReason: 'aborted' });
+      },
+    },
+    tools: { register(t) { R[t.name] = t; } },
+    on(ev, fn) { handlers[ev] = fn; return () => {}; },
+  });
+  const mod = await import(`${ROOT}/index.js?bf=int`);
+  const dispose = mod.default.apply(ctx, { profile: 'bf-int', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30 });
+  const dbp = path.join(home, '.dsh', 'background-task-coordinator', 'bf-int', 'tasks.db');
+  const get1 = (sql, ...a) => { const ro = new DatabaseSync(dbp, { readOnly: true }); const v = ro.prepare(sql).get(...a); ro.close(); return v; };
+  const ex = { agent: { id: 'owner-I', session: { id: 'owner-I' } } };
+
+  const tid = (await R.task_create.execute({ type: 'subagent', title: 'int', objective: 'x' }, ex)).text.match(/taskId=([\w-]+)/)?.[1];
+  await R.task_register_delegation.execute({ taskId: tid, agentId: 'w', sessionId: 'sess-INT' }, ex);
+  const res = await R.task_cancel.execute({ taskId: tid, reason: 'stop' }, ex);
+  ok('2g task_cancel 无 ag.cancel 时优先调用 subagents.interrupt(sid, {kind, parentSessionId})',
+    res.ok &&
+    intCalls.length === 1 &&
+    intCalls[0].targetSessionId === 'sess-INT' &&
+    intCalls[0].authority?.kind === 'user' &&
+    intCalls[0].authority?.parentSessionId === 'owner-I' &&
+    get1('SELECT status FROM tasks WHERE id=?', tid)?.status === 'cancelled',
+    JSON.stringify({ intCalls, status: get1('SELECT status FROM tasks WHERE id=?', tid)?.status }));
+
+  dispose?.();
+  restoreEnv();
+  rm(home);
+}
+
+// ---------------------------------------------------------------------------
 // 3. Windows 沙箱分支：%VAR% 展开 + 完整路径 cmd.exe + 大小写不敏感 env 覆盖
 // ---------------------------------------------------------------------------
 if (process.platform === 'win32') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-win-'));
   process.env.USERPROFILE = home; process.env.HOME = home;
-  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
 
   const R = {}, outs = [];
   const ctx = mkCtx({
@@ -294,7 +346,7 @@ if (process.platform === 'win32') {
 {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-misc-'));
   process.env.USERPROFILE = home; process.env.HOME = home;
-  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
 
   const R = {}, handlers = {}, followupGot = [], logs = [];
   let jobSub = null;
@@ -443,7 +495,7 @@ if (process.platform === 'win32') {
 {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-race-'));
   process.env.USERPROFILE = home; process.env.HOME = home;
-  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS; delete process.env.DSH_HOME;
 
   const R = {}, handlers = {};
   const alive = new Set(['sess-R1', 'sess-R2', 'sess-R3', 'sess-R4']);

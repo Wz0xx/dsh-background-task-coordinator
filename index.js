@@ -2274,7 +2274,17 @@ export function apply(ctx, config) {
                   return ctx.get('subagents', false) ?? ctx.get('subagents');
                 } catch { return undefined; }
               })();
-              if (typeof subSvc?.interruptByParent === 'function') {
+              const parentSessionId = own.caller ?? row.ownerSessionId ?? undefined;
+              if (typeof subSvc?.interrupt === 'function') {
+                scrubPendingOnCancel();
+                preMarkCancelRequested();
+                try {
+                  await subSvc.interrupt(t.nativeSessionId, { kind: 'user', parentSessionId });
+                  nativeOk = 'subagents.interrupt（keepInbox=true，排队指令未清）';
+                } catch (e) {
+                  nativeOk = `interrupt 失败: ${String(e?.message ?? e).slice(0, 100)}`;
+                }
+              } else if (typeof subSvc?.interruptByParent === 'function') {
                 scrubPendingOnCancel();
                 preMarkCancelRequested();
                 try {
@@ -2282,7 +2292,7 @@ export function apply(ctx, config) {
                     t.nativeSessionId,
                     // 0.2.4：toTaskHandle(row) 不含 ownerSessionId，之前 t.ownerSessionId 恒为 undefined；
                     // 改用 row.ownerSessionId（父会话 id）作为回退。
-                    own.caller ?? row.ownerSessionId ?? undefined,
+                    parentSessionId,
                     'continuable',
                   );
                   nativeOk = 'subagents.interruptByParent';
@@ -2290,7 +2300,7 @@ export function apply(ctx, config) {
                   nativeOk = `interruptByParent 失败: ${String(e?.message ?? e).slice(0, 100)}`;
                 }
               } else {
-                nativeOk = 'agent 无 cancel 方法，等 subagent/end 确认';
+                nativeOk = 'agent 无 cancel 方法且宿主无 subagents.interrupt / interruptByParent，等 subagent/end 确认';
               }
             } else if (!hasRealId && !t.nativeId) {
               // **从未绑定**（连 agent 名都没有）：没有任何原生执行单元可中断，

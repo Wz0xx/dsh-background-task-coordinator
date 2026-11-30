@@ -369,7 +369,7 @@ background jobs unavailable: no job controller serves this agent
 
 ### 测试要在**无沙箱**的普通终端里跑
 
-在 DSH 自己的 `workspace-write` 会话里跑 `tests/regression.mjs`，A1 可能因 `spawn EPERM` 假失败：受限 token 下 `spawn(..., { windowsHide: true })`（CREATE_NO_WINDOW）会被拒，mock 里那条 `run()` 直接同步抛错。**不是代码问题。**
+在 DSH 自己的 `workspace-write` 会话里跑 `tests/regression.mjs` 或 `tests/bugfixes.mjs`（第 3a 节要真实 `spawn` `cmd.exe`），可能因 `spawn EPERM` 假失败：受限 token 下 `spawn(..., { windowsHide: true })`（CREATE_NO_WINDOW）会被拒，mock 里那条 `run()` 直接同步抛错。**不是代码问题。**全量请在 DSH 沙箱外的普通终端里跑。
 
 > 说明：这条由报告作者在他那台机器上实测，**本机（`danger-full-access` 会话）没能复现** —— A1 直接通过。按建议写在这里，遇到就用普通终端跑。
 
@@ -419,6 +419,7 @@ background jobs unavailable: no job controller serves this agent
 
 - **0.2.12**：完成全量代码审计，修复 16 项漏洞与工程隐患（共享 subagent 全量结算、取消路径防状态回滚、Windows 沙箱 `%VAR%` 展开与大小写不敏感 env 覆盖、无前缀密钥脱敏、`src/` 与 `lib/` 同步等），新增 `tests/bugfixes.mjs`（21 项回归）。
 - **0.2.13**：修复 `agent/disposed` 与 `subagent/end` 的结算抢跑问题——DSH 宿主 `finishDisposal` 会先触发 `agent/disposed` 再触发 `subagent/end`，现在对非 `cancel_requested` 的活动 subagent 等待 `disposedGraceMs`（默认 `1500ms`）复核；若窗口内收到 `subagent/end` 则立即取消定时器并正常结算，避免误标 `lost`。
+- **0.2.14**：`task_cancel` 兜底路径适配新版宿主 `subagents.interrupt(targetSessionId, { kind: 'user', parentSessionId })`（保留旧版 `interruptByParent` 降级），并修复 `tests/bugfixes.mjs` 在 DSH 注入 `DSH_HOME` 环境下未隔离导致失败的问题。
 - **社区使用实践攻略**：[《任务系统攻略：怎么给自己那只 AI 派活》](docs/task-system-guide-zh-20261130.md)（感谢 `@myh157862` 贡献 PR #3）。
 
 ## 十、许可
