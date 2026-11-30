@@ -407,9 +407,15 @@ background jobs unavailable: no job controller serves this agent
 
 ### 边界（重要，别当成探活的替代）
 
-- **`agent/disposed` 只覆盖 subagent，不覆盖 job**（job 没有 agent 生命周期）
+- `agent/disposed` 只覆盖 subagent，不覆盖 job（job 没有 agent 生命周期）
 - 从没解析出 `nativeSessionId` 的任务匹配不上，仍靠 `sweepOnce` 兜底
 - 补丁 D 触发的取消会**丢弃队列里未投递的指令**，摘要里会写明条数
+
+## 九点十二、0.2.12 – 0.2.13 改了什么（代码审计加固 + 结算抢跑修复 + 社区攻略）
+
+- **0.2.12**：完成全量代码审计，修复 16 项漏洞与工程隐患（共享 subagent 全量结算、取消路径防状态回滚、Windows 沙箱 `%VAR%` 展开与大小写不敏感 env 覆盖、无前缀密钥脱敏、`src/` 与 `lib/` 同步等），新增 `tests/bugfixes.mjs`（21 项回归）。
+- **0.2.13**：修复 `agent/disposed` 与 `subagent/end` 的结算抢跑问题——DSH 宿主 `finishDisposal` 会先触发 `agent/disposed` 再触发 `subagent/end`，现在对非 `cancel_requested` 的活动 subagent 等待 `disposedGraceMs`（默认 `1500ms`）复核；若窗口内收到 `subagent/end` 则立即取消定时器并正常结算，避免误标 `lost`。
+- **社区使用实践攻略**：[《任务系统攻略：怎么给自己那只 AI 派活》](docs/task-system-guide-zh-20261130.md)（感谢 `@myh157862` 贡献 PR #3）。
 
 ## 十、许可
 

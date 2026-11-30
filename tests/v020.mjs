@@ -2781,7 +2781,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     tools: { register(t) { R[t.name] = t; } },
     on(ev, fn) { handlers[ev] = fn; return () => {}; },
   });
-  mod.default.apply(ctx, { global: 20, perOwner: 20, timeoutMinutes: 0.02, sweepSeconds: 600, retentionDays: 30 });
+  mod.default.apply(ctx, { global: 20, perOwner: 20, timeoutMinutes: 0.02, sweepSeconds: 600, retentionDays: 30, disposedGraceMs: 40 });
   const ex = { agent: { id: 's-disp', session: { id: 's-disp' } } };
   const dbp = path.join(home, '.dsh', 'background-task-coordinator', 'disposed', 'tasks.db');
   const { DatabaseSync } = await import('node:sqlite');
@@ -2798,7 +2798,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     return { tid, r };
   };
 
-  // 34.2 running + disposed → lost
+  // 34.2 running + disposed → lost（等过 disposedGraceMs 复核窗口）
   {
     const { tid } = await mkTask('d-running');
     alive.add('sess-RUN');
@@ -2806,6 +2806,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     const before = get1('SELECT status FROM tasks WHERE id=?', tid);
     alive.delete('sess-RUN');                                   // 模拟被销毁
     handlers['agent/disposed']({ agent: { id: 'sess-RUN' } });
+    await new Promise((res) => setTimeout(res, 80));
     const after = get1('SELECT status, error_summary FROM tasks WHERE id=?', tid);
     ok('34.2 running + agent/disposed → lost',
       after.status === 'lost' && String(after.error_summary ?? '').includes('agent/disposed'),

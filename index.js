@@ -716,6 +716,7 @@ export function apply(ctx, config) {
       timeoutMinutes: 120,
       sweepSeconds: 300,
       retentionDays: 30,
+      disposedGraceMs: 1500,
       ...(PLUGIN_CFG && typeof PLUGIN_CFG === 'object' ? PLUGIN_CFG : {}),
     };
     try {
@@ -734,6 +735,7 @@ export function apply(ctx, config) {
       timeoutMinutes: num(lim.timeoutMinutes, 120, 1),
       sweepSeconds: num(lim.sweepSeconds, 300, 1),
       retentionDays: num(lim.retentionDays, 30, 0),
+      disposedGraceMs: num(lim.disposedGraceMs, 1500, 0),
     };
   };
 
@@ -803,6 +805,17 @@ export function apply(ctx, config) {
   const earlyEnds = new Map();
   // 早到的 jobs settled（registry.start 内同步触发 settled 回调时，nativeId 尚未写回台账）。
   const earlyJobEnds = new Map();
+  // agent/disposed 延迟复核定时器（防止 finishDisposal 先 emit agent/disposed 再 settle subagent/end 导致抢跑误标 lost）。
+  let pluginDisposed = false;
+  const pendingDisposals = new Map();
+  const cancelPendingDisposal = (sid) => {
+    const key = String(sid ?? '');
+    const timer = pendingDisposals.get(key);
+    if (timer) {
+      clearTimeout(timer);
+      pendingDisposals.delete(key);
+    }
+  };
   const scrubPendingMessages = (d, taskId, reason) => {
     try {
       for (const m of d.listPendingMessages(taskId)) {
@@ -2851,6 +2864,7 @@ export function apply(ctx, config) {
       const id = info?.sessionId ?? info?.childId ?? info?.agentId ?? info?.id;
       if (!id) return;
       const sid = String(id);
+      cancelPendingDisposal(sid);
       const d = db();
       // 必须两个字段都比：nativeId 存 agent 名（人给的那半），nativeSessionId 存真会话 id（反查那半）。
       // 0.1.4 及以前只比 nativeId，事件到了也认不出 → 台账永远 running（2026-11-27 反馈 #2）。
@@ -2931,10 +2945,11 @@ export function apply(ctx, config) {
     const offDisposed = ctx.on('agent/disposed', (payload) => {
       const sid = payload?.agent?.id;
       if (!sid) return;
+      const sidStr = String(sid);
       const d = db();
       let tasks = [];
       try {
-        tasks = d.findAllActiveByNative(String(sid), [...ACTIVE], 'subagent');
+        tasks = d.findAllActiveByNative(sidStr, [...ACTIVE], 'subagent');
       } catch (e) {
         log(`agent/disposed 查台账失败（不阻塞）：${String(e?.message ?? e).slice(0, 120)}`);
         return;
@@ -2944,28 +2959,73 @@ export function apply(ctx, config) {
       // disposal 之后不会再有绑定，缓存没意义。
       if (!tasks.length) return;
 
-      for (const t of tasks) {
-        const wasCancel = t.status === 'cancel_requested';
-        const terminal = wasCancel ? 'cancelled' : 'lost';
-        const why = wasCancel
-          ? 'agent/disposed：协调器请求过取消，销毁即确认'
-          : 'agent/disposed：原生已销毁但没收到 subagent/end';
+      const settleDisposedList = (list, waitedMs) => {
+        for (const t of list) {
+          const wasCancel = t.status === 'cancel_requested';
+          const terminal = wasCancel ? 'cancelled' : 'lost';
+          const why = wasCancel
+            ? 'agent/disposed：协调器请求过取消，销毁即确认'
+            : (waitedMs > 0
+              ? `agent/disposed：原生已销毁，等了 ${waitedMs}ms 复核仍未收到 subagent/end`
+              : 'agent/disposed：原生已销毁但没收到 subagent/end');
 
-        scrubPendingMessages(d, t.id, '子代理已销毁，清理待补投指令');
-        d.updateTaskFields(t.id, {
-          status: terminal,
-          currentStage: 'settled',
-          errorSummary: terminal === 'cancelled'
-            ? (t.errorSummary ?? why)
-            : why,
-          updatedAt: Date.now(),
-          completedAt: Date.now(),
-        });
-        emitEvent(null, t.id, terminal === 'cancelled' ? 'task.cancelled' : 'task.lost', 'executor', why);
-        // agent/disposed 没有原生通知通道（不像 subagent/end 会自己回到前台），
-        // 所以这里必须自己投一条，否则用户永远不知道任务结束了。
-        settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title, errorSummary: why }, { selfProduced: true });
-        log(`结算（agent/disposed）：${t.id} → ${terminal}`);
+          scrubPendingMessages(d, t.id, '子代理已销毁，清理待补投指令');
+          d.updateTaskFields(t.id, {
+            status: terminal,
+            currentStage: 'settled',
+            errorSummary: terminal === 'cancelled'
+              ? (t.errorSummary ?? why)
+              : why,
+            updatedAt: Date.now(),
+            completedAt: Date.now(),
+          });
+          emitEvent(null, t.id, terminal === 'cancelled' ? 'task.cancelled' : 'task.lost', 'executor', why);
+          // agent/disposed 没有原生通知通道（不像 subagent/end 会自己回到前台），
+          // 所以这里必须自己投一条，否则用户永远不知道任务结束了。
+          settleNotification(null, { id: t.id, status: terminal, ownerSessionId: t.ownerSessionId, title: t.title, errorSummary: why }, { selfProduced: true });
+          log(`结算（agent/disposed）：${t.id} → ${terminal}`);
+        }
+      };
+
+      const cancelTasks = tasks.filter((t) => t.status === 'cancel_requested');
+      if (cancelTasks.length) {
+        settleDisposedList(cancelTasks, 0);
+      }
+
+      const runningTasks = tasks.filter((t) => t.status !== 'cancel_requested');
+      if (!runningTasks.length) return;
+
+      const graceMs = LIMITS_READ().disposedGraceMs;
+      const finalizeDisposedLost = (waitedMs) => {
+        if (pluginDisposed) return;
+        let remaining = [];
+        try {
+          remaining = db().findAllActiveByNative(sidStr, [...ACTIVE], 'subagent');
+        } catch (e) {
+          log(`agent/disposed 复核查台账失败（不阻塞）：${String(e?.message ?? e).slice(0, 120)}`);
+          return;
+        }
+        if (!remaining.length) return;
+        settleDisposedList(remaining, waitedMs);
+      };
+
+      if (graceMs <= 0) {
+        finalizeDisposedLost(0);
+        return;
+      }
+
+      if (!pendingDisposals.has(sidStr)) {
+        const timer = setTimeout(() => {
+          pendingDisposals.delete(sidStr);
+          try {
+            finalizeDisposedLost(graceMs);
+          } catch (e) {
+            log(`agent/disposed 延迟复核失败（不阻塞）：${String(e?.message ?? e).slice(0, 120)}`);
+          }
+        }, graceMs);
+        if (typeof timer?.unref === 'function') timer.unref();
+        pendingDisposals.set(sidStr, timer);
+        log(`agent/disposed：${sidStr} 等待 ${graceMs}ms 复核 subagent/end`);
       }
     });
     if (typeof offDisposed === 'function') disposers.push(offDisposed);
@@ -3228,6 +3288,9 @@ export function apply(ctx, config) {
   disposers.push(() => clearInterval(sweepTimer));
 
   return () => {
+    pluginDisposed = true;
+    for (const timer of pendingDisposals.values()) clearTimeout(timer);
+    pendingDisposals.clear();
     try { offPrompt?.(); } catch { /* 提示词摘不掉也不影响卸载 */ }
     for (const d of disposers) {
       try {

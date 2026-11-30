@@ -55,7 +55,7 @@ const restoreEnv = () => {
     on(ev, fn) { handlers[ev] = fn; return () => {}; },
   });
   const mod = await import(`${ROOT}/index.js?bf=shared`);
-  const dispose = mod.default.apply(ctx, { profile: 'bf-shared', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30 });
+  const dispose = mod.default.apply(ctx, { profile: 'bf-shared', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30, disposedGraceMs: 40 });
   const dbp = path.join(home, '.dsh', 'background-task-coordinator', 'bf-shared', 'tasks.db');
   const get1 = (sql, ...a) => { const ro = new DatabaseSync(dbp, { readOnly: true }); const v = ro.prepare(sql).get(...a); ro.close(); return v; };
   const ex = { agent: { id: 'owner-S', session: { id: 'owner-S' } } };
@@ -79,6 +79,7 @@ const restoreEnv = () => {
   await R.task_register_delegation.execute({ taskId: d2, agentId: 'w2', sessionId: 'sess-SHARE-2' }, ex);
   alive.delete('sess-SHARE-2');
   handlers['agent/disposed']({ agent: { id: 'sess-SHARE-2' } });
+  await new Promise((r) => setTimeout(r, 80));
   ok('1b 共享 subagent 收到 agent/disposed 时两条任务都落 lost',
     get1('SELECT status FROM tasks WHERE id=?', d1)?.status === 'lost' &&
     get1('SELECT status FROM tasks WHERE id=?', d2)?.status === 'lost',
@@ -329,7 +330,7 @@ if (process.platform === 'win32') {
     on(ev, fn) { handlers[ev] = fn; return () => {}; },
   });
   const mod = await import(`${ROOT}/index.js?bf=misc`);
-  const dispose1 = mod.default.apply(ctx, { profile: '..', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30 });
+  const dispose1 = mod.default.apply(ctx, { profile: '..', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30, disposedGraceMs: 40 });
   const dirLog = logs.find((l) => l.includes('台账目录：')) ?? '';
   const dirMatch = dirLog.match(/台账目录：(.+?)（来源/);
   const resolvedDir = dirMatch ? dirMatch[1] : '';
@@ -411,6 +412,7 @@ if (process.platform === 'win32') {
   resolveGate?.();
   await pBind2;
   handlers['agent/disposed']({ agent: { id: 'sess-NO-STEER' } });
+  await new Promise((r) => setTimeout(r, 80));
   ok('4j settleNotification 在 agents 未 ACTIVE 时仍能投递',
     followupGot.some((x) => x.includes(tLost)), JSON.stringify(followupGot));
 
@@ -431,6 +433,93 @@ if (process.platform === 'win32') {
   ok('4k 旧实例 dispose 不关闭新实例的 SQLite 连接', rAfterOldDispose.ok, rAfterOldDispose.text);
 
   dispose2?.();
+  restoreEnv();
+  rm(home);
+}
+
+// ---------------------------------------------------------------------------
+// 5. agent/disposed vs subagent/end 结算抢跑（1500ms 延迟复核）
+// ---------------------------------------------------------------------------
+{
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'bf-race-'));
+  process.env.USERPROFILE = home; process.env.HOME = home;
+  delete process.env.DSH_PROFILE_DIR; delete process.env.DSH_PROFILE; delete process.env.DSH_COORD_LIMITS;
+
+  const R = {}, handlers = {};
+  const alive = new Set(['sess-R1', 'sess-R2', 'sess-R3', 'sess-R4']);
+  const tree = {
+    'owner-R': [
+      { id: 'sess-R1', label: 'r1', createdAt: 1 },
+      { id: 'sess-R2', label: 'r2', createdAt: 2 },
+      { id: 'sess-R3', label: 'r3', createdAt: 3 },
+      { id: 'sess-R4', label: 'r4', createdAt: 4 },
+    ],
+  };
+  const ctx = mkCtx({
+    logger: { info: () => {} },
+    jobs: { start() { return 'nj'; }, get() { return { status: 'running' }; }, readAt() { return { chunks: [] }; }, kill() {}, events: { subscribe() { return () => {}; } } },
+    agents: { get(id) { return alive.has(id) ? { id, status: 'running', followup() {}, steer() {}, cancel() {} } : undefined; } },
+    workingDirectory: { ensure: async () => process.cwd() },
+    sandboxPolicy: { resolve: async () => ({ mode: 'danger-full-access' }) },
+    sandbox: { confine: async (a) => ({ argv: a }) },
+    subagents: { listChildren: async (p) => tree[p] ?? [], listDescendants: async (p) => tree[p] ?? [] },
+    tools: { register(t) { R[t.name] = t; } },
+    on(ev, fn) { handlers[ev] = fn; return () => {}; },
+  });
+  const mod = await import(`${ROOT}/index.js?bf=race`);
+  const dispose = mod.default.apply(ctx, { profile: 'bf-race', global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30, disposedGraceMs: 120 });
+  const dbp = path.join(home, '.dsh', 'background-task-coordinator', 'bf-race', 'tasks.db');
+  const get1 = (sql, ...a) => { const ro = new DatabaseSync(dbp, { readOnly: true }); const v = ro.prepare(sql).get(...a); ro.close(); return v; };
+  const ex = { agent: { id: 'owner-R', session: { id: 'owner-R' } } };
+  const mkAndBind = async (title, label, sid) => {
+    const tid = (await R.task_create.execute({ type: 'subagent', title, objective: 'x' }, ex)).text.match(/taskId=([\w-]+)/)?.[1];
+    await R.task_register_delegation.execute({ taskId: tid, agentId: label, sessionId: sid }, ex);
+    return tid;
+  };
+
+  // 5a: agent/disposed 先到，30ms 后 subagent/end(completed) 到达 → 必须落 succeeded，且 180ms 后不被覆盖成 lost
+  const t1 = await mkAndBind('race-ok', 'r1', 'sess-R1');
+  alive.delete('sess-R1');
+  handlers['agent/disposed']({ agent: { id: 'sess-R1' } });
+  await new Promise((r) => setTimeout(r, 30));
+  handlers['subagent/end']({ id: 'sess-R1', stopReason: 'completed' });
+  await new Promise((r) => setTimeout(r, 160));
+  ok('5a agent/disposed 抢跑后窗口内收到 subagent/end → 正常落 succeeded 不被误标 lost',
+    get1('SELECT status FROM tasks WHERE id=?', t1)?.status === 'succeeded',
+    get1('SELECT status FROM tasks WHERE id=?', t1)?.status);
+
+  // 5b: agent/disposed 后一直没有 subagent/end → 窗口内仍 running，窗口后落 lost 并带复核耗时
+  const t2 = await mkAndBind('race-lost', 'r2', 'sess-R2');
+  alive.delete('sess-R2');
+  handlers['agent/disposed']({ agent: { id: 'sess-R2' } });
+  await new Promise((r) => setTimeout(r, 30));
+  const mid2 = get1('SELECT status FROM tasks WHERE id=?', t2)?.status;
+  await new Promise((r) => setTimeout(r, 150));
+  const after2 = get1('SELECT status, error_summary FROM tasks WHERE id=?', t2);
+  ok('5b agent/disposed 超过复核窗口仍无 subagent/end → 落 lost 且记录复核耗时',
+    mid2 === 'running' && after2?.status === 'lost' && String(after2?.error_summary ?? '').includes('等了 120ms 复核'),
+    `mid=${mid2} after=${after2?.status} err=${after2?.error_summary}`);
+
+  // 5c: cancel_requested + agent/disposed → 立即落 cancelled（不等窗口）
+  const t3 = await mkAndBind('race-cancel', 'r3', 'sess-R3');
+  await R.task_cancel.execute({ taskId: t3, reason: 'stop' }, ex);
+  alive.delete('sess-R3');
+  handlers['agent/disposed']({ agent: { id: 'sess-R3' } });
+  ok('5c cancel_requested 收到 agent/disposed 立即落 cancelled 不等窗口',
+    get1('SELECT status FROM tasks WHERE id=?', t3)?.status === 'cancelled',
+    get1('SELECT status FROM tasks WHERE id=?', t3)?.status);
+
+  // 5d: 复核窗口内调用 dispose() 不会在关库后写库抛错
+  const t4 = await mkAndBind('race-dispose', 'r4', 'sess-R4');
+  alive.delete('sess-R4');
+  handlers['agent/disposed']({ agent: { id: 'sess-R4' } });
+  dispose?.();
+  await new Promise((r) => setTimeout(r, 160));
+  const ro4 = new DatabaseSync(dbp, { readOnly: true });
+  const st4 = ro4.prepare('SELECT status FROM tasks WHERE id=?').get(t4)?.status;
+  ro4.close();
+  ok('5d dispose() 会清理未到期的复核定时器，关库后不再误写', st4 === 'running', st4);
+
   restoreEnv();
   rm(home);
 }
