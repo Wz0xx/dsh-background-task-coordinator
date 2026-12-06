@@ -432,11 +432,12 @@ background jobs unavailable: no job controller serves this agent
 - **0.2.12**：完成全量代码审计，修复 16 项漏洞与工程隐患（共享 subagent 全量结算、取消路径防状态回滚、Windows 沙箱 `%VAR%` 展开与大小写不敏感 env 覆盖、无前缀密钥脱敏、`src/` 与 `lib/` 同步等），新增 `tests/bugfixes.mjs`（21 项回归）。
 - **0.2.13**：修复 `agent/disposed` 与 `subagent/end` 的结算抢跑问题——DSH 宿主 `finishDisposal` 会先触发 `agent/disposed` 再触发 `subagent/end`，现在对非 `cancel_requested` 的活动 subagent 等待 `disposedGraceMs`（默认 `1500ms`）复核；若窗口内收到 `subagent/end` 则立即取消定时器并正常结算，避免误标 `lost`。
 - **0.2.14**：`task_cancel` 兜底路径适配新版宿主 `subagents.interrupt(targetSessionId, { kind: 'user', parentSessionId })`（保留旧版 `interruptByParent` 降级），并修复 `tests/bugfixes.mjs` 在 DSH 注入 `DSH_HOME` 环境下未隔离导致失败的问题。
+- **0.2.15**：`task_append_message` 新增 opt-in 参数 `reopen: true` 支持续跑已终态的 `subagent` 任务（活句柄 + `subagents.sendMessage` 冷恢复双通道、并发额度预检、CAS 回滚守卫与 epoch 幂等/通知隔离；感谢 `@myh157862` 贡献 PR #6）。
 - **社区使用实践攻略**：[《任务系统攻略：怎么给自己那只 AI 派活》](docs/task-system-guide-zh-20261130.md)（感谢 `@myh157862` 贡献 PR #3）。
 
-## 九点十三、终态续跑（`reopen`，分支 `feat/reopen-terminal-task`）
+## 九点十三、终态续跑（`reopen`，0.2.15 起）
 
-> 这一节是**拟提 PR 的新功能**，不在 0.2.14 发布内容里。上游从 0.1.8 起刻意堵死「终态复活」（`task_register_delegation` / `task_append_message` 都直接拒绝并建议新建任务），所以这是显式开关式的反方向需求：不传 `reopen` 时状态机行为与 0.2.14 一致，唯一差异是终态拒绝文案改成可执行的「要续跑请传 reopen: true」。
+> 本功能自 **0.2.15** 起正式合入（感谢 `@myh157862` 贡献 PR #6）。为兼容 0.1.8+ 默认禁止「终态复活」的设计，`reopen` 采用显式开关（默认 `false`）：不传 `reopen` 时状态机行为与 0.2.14 完全一致，唯一差异是终态拒绝文案改为可执行的「要续跑请传 reopen: true」。
 
 - `task_append_message` 新增布尔参数 `reopen`（默认 `false`）。
 - 只有 `subagent` 能续；`job` 恒拒（原生无 stdin，续跑无从谈起）。
