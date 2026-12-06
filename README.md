@@ -132,7 +132,7 @@ background jobs unavailable: no job controller serves this agent
 | `task_list` | 看有哪些在跑 |
 | `task_describe` | 看某一个的阶段、进度、结果摘要 |
 | `task_register_delegation` | 把原生 `subagent` 建出来的子代理绑进台账 |
-| `task_append_message` | 追加指令（`next-turn` / `next-step`） |
+| `task_append_message` | 追加指令（`next-turn` / `next-step`）；已终态的 subagent 传 `reopen: true` 可续跑 |
 | `task_cancel` | 取消 |
 | `task_context` | 任务级共享上下文：阶段、决策、改动过的文件、待办 |
 | `task_probe` | 诊断：列出宿主 jobs/agents 服务的方法面，排查环境用 |
@@ -140,6 +140,18 @@ background jobs unavailable: no job controller serves this agent
 ### 一条重要约定
 
 `type=job` 建出来的任务**收不到追加指令**。后台命令没有 stdin 写端，插件会如实返回 `undeliverable` 并记进台账，不会假装投递成功。要能改要求的，用 `type=subagent`。
+
+### 终态续跑（`reopen: true`，仅 subagent）
+
+任务已经 `succeeded` / `failed` / `cancelled` / `lost` 之后，**默认不再收指令**（原话是「要续跑请传 reopen: true」）。显式传 `reopen: true` 时：
+
+1. 先校验：必须是 `subagent`、必须已解析出 `nativeSessionId`、原生那头必须还能续——优先用还驻留的活 agent（`followup` / `steer`），拿不到就走宿主 `ctx.subagents.sendMessage` 的冷恢复通道（DSH 0.2.2+，不可续的子代理会抛 `NOT_RESUMABLE`）。
+2. 能续：状态打回 `running`、清 `completedAt`、按 `timeoutMinutes` 重算 `labels.deadlineAt`（维护循环按新 deadline 清扫）、撤掉该 sid 上旧的 `agent/disposed` 复核定时器与早到 `subagent/end` 缓存、记 `task.reopened`，然后把这条指令投过去。
+3. 续不上（无原生会话 id / 原生已销毁且不可续 / 投递报错）：**状态保持原终态**，只留 `task.reopen_attempt` + `task.reopen_failed` 两条审计事件，不留半截。
+
+限额：`reopen` 等于**重新占一个并发额度**，和 `task_create` 同一套计数（`global` / `perOwner`），满了直接拒。`lost` 能不能续，判据是原生会话还在不在、能不能冷恢复——不能就拒，不会把一条查无此人的任务「点活」。
+
+细节与失败面见 [`docs/reopen-terminal-task-zh-20261206.md`](docs/reopen-terminal-task-zh-20261206.md)。
 
 ---
 
@@ -421,6 +433,20 @@ background jobs unavailable: no job controller serves this agent
 - **0.2.13**：修复 `agent/disposed` 与 `subagent/end` 的结算抢跑问题——DSH 宿主 `finishDisposal` 会先触发 `agent/disposed` 再触发 `subagent/end`，现在对非 `cancel_requested` 的活动 subagent 等待 `disposedGraceMs`（默认 `1500ms`）复核；若窗口内收到 `subagent/end` 则立即取消定时器并正常结算，避免误标 `lost`。
 - **0.2.14**：`task_cancel` 兜底路径适配新版宿主 `subagents.interrupt(targetSessionId, { kind: 'user', parentSessionId })`（保留旧版 `interruptByParent` 降级），并修复 `tests/bugfixes.mjs` 在 DSH 注入 `DSH_HOME` 环境下未隔离导致失败的问题。
 - **社区使用实践攻略**：[《任务系统攻略：怎么给自己那只 AI 派活》](docs/task-system-guide-zh-20261130.md)（感谢 `@myh157862` 贡献 PR #3）。
+
+## 九点十三、终态续跑（`reopen`，分支 `feat/reopen-terminal-task`）
+
+> 这一节是**拟提 PR 的新功能**，不在 0.2.14 发布内容里。上游从 0.1.8 起刻意堵死「终态复活」（`task_register_delegation` / `task_append_message` 都直接拒绝并建议新建任务），所以这是显式开关式的反方向需求：不传 `reopen` 时状态机行为与 0.2.14 一致，唯一差异是终态拒绝文案改成可执行的「要续跑请传 reopen: true」。
+
+- `task_append_message` 新增布尔参数 `reopen`（默认 `false`）。
+- 只有 `subagent` 能续；`job` 恒拒（原生无 stdin，续跑无从谈起）。
+- 续跑通道按优先级：① 还驻留的活 agent（`followup` / `steer`，与活动态追加同一条）；② 宿主 `ctx.subagents.sendMessage(sender, childId, …)` 冷恢复（DSH 0.2.2+）。
+- 续上才记 `task.reopened`；投递失败整条回滚，只留 `task.reopen_attempt` / `task.reopen_failed`。
+- 重新占一个并发额度（`global` / `perOwner`），与 `task_create` 同一套计数。
+- 数据库**零迁移**：只新增事件类型，`deadlineAt` 沿用 `labels` JSON 列，`completedAt` 既有列清空。
+- 回滚带 **CAS 守卫**：投递窗口（冷恢复最长 30s）内若任务被取消或已落新终态，保留较新的状态、不覆盖。
+- 终态通知去重键**首轮与旧版逐字相同**（升级无缝、不会重复发），reopen 之后的轮次才带 `:e<n>`。
+- 语义表、失败面与测试回执见 [`docs/reopen-terminal-task-zh-20261206.md`](docs/reopen-terminal-task-zh-20261206.md)。
 
 ## 十、许可
 
