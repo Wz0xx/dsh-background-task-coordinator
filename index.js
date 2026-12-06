@@ -22,6 +22,7 @@ import {
   resolveSubagentBinding,
   probeSubagentCapabilities,
   getAgentHandle,
+  getSubagentsService,
 } from './compat/subagents-adapter.js';
 
 export const inject = ['tools', 'jobs', 'agents', 'systemPrompt'];
@@ -41,6 +42,7 @@ const PROMPT_TEXT = `## 后台任务
 - **建**：\`task_create\`。\`type=job\` 是命令，\`objective\` 第一行写能直接执行的命令行，后续行写它在做什么；\`type=subagent\` 是交给另一个你自己，\`objective\` 写清目标和验收。标题两到三十个字。
 - **查**：\`task_list\` 看有哪些在跑，\`task_describe\` 看某一个的阶段、进度和结果摘要。进度只报实到的输出段数，不要编百分比。
 - **追加**：跑到一半要改要求，用 \`task_append_message\`。job 这条拿不到 stdin，会如实回 undeliverable；subagent 走原生通道，下一步就收到。
+- **续跑**：任务已终态还要接着干，传 \`reopen: true\`（只 subagent，会先打回 running 并重新占一个并发额度；原生续不上会拒并保持终态）。
 - **停**：\`task_cancel\`。取消会按进程树杀，不留尾巴。
 - **留话**：\`task_context\` 记阶段、关键决策、改动过的文件、待办。另一个会话接手时不用重新问一遍。
 - **绑子代理**：用 \`subagent\` 工具建完，把返回的 id 交给 \`task_register_delegation\`，台账才会跟着原生状态走；不绑的话它永远停在 running。
@@ -599,7 +601,15 @@ function emitEvent(_dbRef, taskId, type, _actor, payload) {
 //   · 投不出去就如实记下来，措辞不许退回到「已送达」。
 // ---------------------------------------------------------------------------
 function settleNotification(_dbRef, t, opts = {}) {
-  const key = `notice:${t.id}:${t.status}`;
+  // 通知去重也要带 epoch：reopen 出来的第二跑如果落同一个终态（比如再 lost 一次），
+  // 只按 taskId+status 去重会把第二次通知吞掉，用户以为它还卡着。
+  let noticeEpoch = 0;
+  try { noticeEpoch = Number(db().getTask(t.id)?.labels?.reopenCount) || 0; } catch { /* 查不到按首轮算 */ }
+  // 首轮不加后缀：升级前已入账的 `notice:<id>:<status>` 键必须继续命中，
+  // 否则升级后会把同一终态的通知再发一次。epoch>0 才带 `:e<n>`。
+  const key = noticeEpoch > 0
+    ? `notice:${t.id}:${t.status}:e${noticeEpoch}`
+    : `notice:${t.id}:${t.status}`;
   const claimed = db().claimIdempotency('notice', key, Date.now());
   if (!claimed) return; // 已入过账
 
@@ -1003,6 +1013,272 @@ export function apply(ctx, config) {
       log(`job 探活补账：${t.id} → ${terminal}（原生 ${view.status}）`);
     }
     return swept;
+  }
+
+  // ---------------------------------------------------------------------
+  // 终态续跑（reopen）——task_append_message 带 reopen:true 时走这里
+  //
+  // 语义：把已落终态的 subagent 任务打回 running，再把这条指令投给原生。
+  // 两条续跑通道（按优先级）：
+  //   ① live handle：getAgentHandle(ctx,t) 还能拿到活 agent（跑完但驻留、或
+  //      interrupt 后未销毁）——与活动态 append 走同一条 followup/steer；
+  //   ② cold resume：宿主 ctx.subagents.sendMessage(sender, childId, ...)，
+  //      由 DSH 原生按持久化会话恢复目标子代理（0.2.2 起；不可续的子代理会
+  //      抛 NOT_RESUMABLE）。sender 必须是发起会话那个活着的根 agent。
+  // 续不上（无 nativeSessionId / 两条通道都没有 / 投递报错）→ 状态保持原终态。
+  //
+  // 限额：reopen 等于重新占一个并发额度（LIMITS.global / LIMITS.perOwner），
+  // 与 task_create 同一套计数，满了就拒。
+  //
+  // 防重复结算：翻状态前先撤掉这个 sid 上可能还挂着的 agent/disposed 复核
+  // 定时器，并清掉早到 subagent/end 缓存——旧 epoch 的记录不该再结算新一跑。
+  // ---------------------------------------------------------------------
+  async function reopenTerminalTask(row, args, exec) {
+    const d = db();
+    const tid = row.id;
+    const prev = {
+      status: row.status,
+      stage: row.currentStage ?? null,
+      completedAt: row.completedAt ?? null,
+      resultSummary: row.resultSummary ?? null,
+      errorSummary: row.errorSummary ?? null,
+      labels: row.labels ?? null,
+    };
+    const fail = (why) => ({ ok: false, text: `续跑失败：${why}状态保持 ${prev.status}，未做任何改动。` });
+
+    if (row.type !== 'subagent') return fail('job 没有可续的原生会话（原生无 stdin 写端）。');
+    const content = String(args?.content ?? '');
+    if (!content.trim()) return { ok: false, text: '指令内容为空' };
+    const t = toTaskHandle(row);
+    if (!t.nativeSessionId) return fail('任务没有原生会话 id（nativeSessionId 为空），续不上。');
+
+    const safeContent = redactSecrets(content);
+    const mode = args?.mode === 'next-step' ? 'next-step' : 'next-turn';
+    const idem = String(args?.idempotencyKey ?? '').slice(0, 128);
+    const mid = `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    const autoKey = `msg:${tid}:user:${fnv1a(content)}`;
+    // 幂等键带 epoch：续跑开的是新一轮，上一轮（running 期间）投过的同一句话不能把这次续跑吞掉。
+    // 失败重试时 reopenCount 还没涨，键不变 → 仍能按幂等键重试。
+    const nextEpoch = (Number(row.labels?.reopenCount) || 0) + 1;
+    const checkKey = `${idem || autoKey}#e${nextEpoch}`;
+    const prior = d.listMessages(tid).filter((m) => m.idempotencyKey === checkKey);
+    const settled = prior.find((m) => m.status === 'delivered' || m.status === 'cancelled');
+    if (settled) {
+      return { ok: settled.status === 'delivered', text: `幂等命中：指令 ${settled.messageId} 已是 ${settled.status}，本次未重复续跑。（idempotencyKey=${checkKey}）` };
+    }
+    // 与活动态 append 一致：没投成的那条只在确定要写新行之前删，避免消息凭空消失。
+    let purged = false;
+    const mustPurge = () => {
+      if (purged) return;
+      purged = true;
+      for (const m of prior) {
+        try { d.deleteMessage(m.messageId); } catch { /* 单条失败不阻塞本次续跑 */ }
+      }
+    };
+
+    // ---- 并发额度：reopen = 重新占一个活动名额 ----
+    const LIMITS = LIMITS_READ();
+    const activeAll = d.listActive([...ACTIVE]);
+    if (activeAll.length >= LIMITS.global) {
+      return fail(`已达全局活动任务上限（${activeAll.length}/${LIMITS.global}，DSH_COORD_LIMITS 可调）；reopen 会重新占一个并发额度。`);
+    }
+    const mine = row.ownerSessionId
+      ? activeAll.filter((x) => String(x.ownerSessionId ?? '') === String(row.ownerSessionId))
+      : [];
+    if (mine.length >= LIMITS.perOwner) {
+      return fail(`本会话活动任务已达上限（${mine.length}/${LIMITS.perOwner}，DSH_COORD_LIMITS 可调）；reopen 会重新占一个并发额度。`);
+    }
+
+    // ---- 续跑通道探测（先不发消息，确认能续再翻状态）----
+    let ag = null;
+    let probeErr = null;
+    try {
+      ag = getAgentHandle(ctx, t);
+    } catch (e) {
+      probeErr = e;
+    }
+    const liveOk = !!ag && (typeof ag.followup === 'function' || typeof ag.steer === 'function');
+    const subSvc = getSubagentsService(ctx);
+    const coldOk = !liveOk && typeof subSvc?.sendMessage === 'function';
+    let senderAg = null;
+    if (!liveOk) {
+      if (!coldOk) {
+        return fail(
+          `原生 agent ${t.nativeId ?? t.nativeSessionId} 已不可达`
+          + `${probeErr ? `（探活报错：${String(probeErr?.message ?? probeErr).slice(0, 120)}）` : ''}`
+          + '，且宿主 subagents 服务没有 sendMessage 续跑通道（需要支持可续子代理的 DSH）。',
+        );
+      }
+      // sender 候选：① 当下这次调用的 agent（ownedBy 已保证它就是 owner）——owner 的
+      // agent 注册表一时查不到时更可靠；② 退到 agents.get(ownerSessionId)。
+      // 两个都要求有 followup/steer（sendMessage 的 rootOf 会拿它当树根）。
+      const usable = (a) => !!a && (typeof a.followup === 'function' || typeof a.steer === 'function');
+      const candidates = [];
+      const callerId = exec?.agent ? String(exec.agent.id ?? exec.agent.session?.id ?? '') : '';
+      if (exec?.agent && callerId && callerId === String(row.ownerSessionId ?? '')) candidates.push(exec.agent);
+      try {
+        const agentsSvc = typeof ctx.get === 'function' ? (ctx.get('agents', false) ?? ctx.get('agents')) : undefined;
+        if (row.ownerSessionId && typeof agentsSvc?.get === 'function') candidates.push(agentsSvc.get(row.ownerSessionId));
+      } catch { /* 查询失败就只用调用者候选 */ }
+      senderAg = candidates.find(usable) ?? null;
+      if (!senderAg) return fail('发起会话当前没有活的 agent（或它没有 followup/steer），冷恢复缺少发送方根，续不上。');
+    }
+
+    // ---- 翻状态：running + 清 completedAt + 按 timeoutMinutes 重置 deadline ----
+    // CAS：翻之前重读一次，防止并发 reopen / 结算把状态改了。
+    const fresh = d.getTask(tid);
+    if (!fresh || fresh.status !== prev.status) {
+      return { ok: false, text: `任务状态刚变过（${fresh?.status ?? '不存在'}），本次续跑取消。` };
+    }
+    const now = Date.now();
+    const deadlineAt = now + LIMITS.timeoutMinutes * 60_000;
+    const reopenCount = (Number(row.labels?.reopenCount) || 0) + 1;
+    const labels = {
+      ...(row.labels && typeof row.labels === 'object' ? row.labels : {}),
+      deadlineAt: String(deadlineAt),
+      deadlineMinutes: String(LIMITS.timeoutMinutes),
+      reopenedAt: String(now),
+      reopenCount: String(reopenCount),
+    };
+    d.updateTaskFields(tid, {
+      status: 'running',
+      currentStage: 'reopened',
+      completedAt: null,
+      // 上一轮的结果/错误摘要不再成立：留着会让 task_describe 出现「running 但带着 lost 原因」的自相矛盾。
+      resultSummary: null,
+      errorSummary: null,
+      updatedAt: now,
+      labels,
+    });
+    // 防重复结算：旧 epoch 的 disposed 复核定时器与早到 end 缓存都撤掉。
+    cancelPendingDisposal(String(t.nativeSessionId));
+    try { earlyEnds.delete(String(t.nativeSessionId)); } catch { /* 内存态，清了就行 */ }
+    // 先记「尝试」：投递失败会整条回滚，那时不该留下一条成功的 task.reopened。
+    emitEvent(null, tid, 'task.reopen_attempt', 'model', `from=${prev.status} reopen#${reopenCount} deadline=${LIMITS.timeoutMinutes}min`);
+
+    // ---- 投递；失败要整条回滚，不留半截 ----
+    // 注意：状态在 `await sendMessage` 之前就已经翻成 running，投递最长可能等 30s。
+    // 这段窗口里任务可能被 task_cancel 取消、或子代理极快结束落了新终态；那时
+    // 无条件覆写回 prev.status 会把更新的状态盖掉。所以回滚前先 CAS 重读：
+    // 只有库里还是「本次 reopen 出来的 running」才允许回滚。
+    // 返回值：'rolled-back' | 'skipped'（已被并发改写，保留新状态） | 'failed'（回滚写库失败）。
+    const rollback = (why) => {
+      let outcome = 'rolled-back';
+      try {
+        const cur = d.getTask(tid);
+        const stillOurs = cur
+          && cur.status === 'running'
+          && (Number(cur.labels?.reopenCount) || 0) === reopenCount;
+        if (!stillOurs) {
+          outcome = 'skipped';
+          log(`reopen 回滚跳过：${tid} 已被并发改写为 ${cur?.status ?? '不存在'}（reopen#${cur?.labels?.reopenCount ?? '?'}），保留新状态`);
+        } else {
+          d.updateTaskFields(tid, {
+            status: prev.status,
+            currentStage: prev.stage,
+            // 原值原样还原（含 null）：回滚不该顺手补一个 completedAt。
+            completedAt: prev.completedAt,
+            resultSummary: prev.resultSummary,
+            errorSummary: prev.errorSummary,
+            updatedAt: Date.now(),
+            labels: prev.labels,
+          });
+        }
+      } catch (e) {
+        outcome = 'failed';
+        log(`reopen 回滚写库失败（需人工核对）：${String(e?.message ?? e).slice(0, 160)}`);
+      }
+      const note = outcome === 'rolled-back' ? '' : outcome === 'skipped' ? '（已被并发改写，未回滚覆盖）' : '（回滚写库失败）';
+      emitEvent(null, tid, 'task.reopen_failed', 'model', `${why}${note}`.slice(0, 200));
+      log(`续跑失败${
+        outcome === 'rolled-back' ? '并回滚' : outcome === 'skipped' ? '，回滚跳过' : '，回滚失败'
+      }：${tid} → ${outcome === 'rolled-back' ? prev.status : '保留当前状态'}（${String(why).slice(0, 120)}）`);
+      return outcome;
+    };
+    let channel = '';
+    try {
+      // followup / steer 收的是消息对象，不是字符串（与活动态 append 同一构造）
+      const message = {
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: content }],
+        source: { kind: 'user' },
+      };
+      if (liveOk) {
+        let actualMode = mode;
+        if (mode === 'next-step' && typeof ag.steer === 'function') {
+          ag.steer(message);
+        } else if (typeof ag.followup === 'function') {
+          if (mode === 'next-step') actualMode = 'next-turn';
+          ag.followup(message);
+        } else {
+          throw new Error('这个 agent 没有 followup/steer');
+        }
+        channel = actualMode === 'next-step' ? 'agent-inbox-next-step' : 'agent-inbox-next-turn';
+      } else {
+        const signal = typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function' ? AbortSignal.timeout(30_000) : undefined;
+        await subSvc.sendMessage(
+          senderAg,
+          t.nativeSessionId,
+          [{ type: 'text', text: content }],
+          { signal },
+        );
+        channel = 'subagent-sendMessage-resume';
+      }
+    } catch (e) {
+      // 保留错误码：NOT_RESUMABLE（不可续，重试无意义）跟 ACTIVATION_CLOSING
+      // （正在关闭，稍后可能能续）对调用方是两种决定，压成一句纯文本就分不清了。
+      const code = String(e?.code ?? e?.name ?? '').trim();
+      const why = String(e?.message ?? e).slice(0, 200);
+      const whyFull = code && !why.includes(code) ? `${why} [${code}]` : why;
+      const rollbackOutcome = rollback(whyFull);
+      mustPurge();
+      d.insertMessage({
+        messageId: mid,
+        taskId: tid,
+        sender: 'user',
+        content: safeContent.slice(0, 500),
+        idempotencyKey: checkKey,
+        status: 'undeliverable',
+        channel: 'none',
+        reason: `reopen 投递失败: ${whyFull}`.slice(0, 160),
+        createdAt: Date.now(),
+      });
+      if (rollbackOutcome === 'rolled-back') {
+        return { ok: false, text: `续跑失败：原生续跑通道投递报错（${whyFull}）。已回滚到 ${prev.status}，未留半截。` };
+      }
+      if (rollbackOutcome === 'skipped') {
+        const cur = d.getTask(tid);
+        return {
+          ok: false,
+          text: `续跑失败：原生续跑通道投递报错（${whyFull}）。但台账在这段窗口里已被并发改写（当前 ${cur?.status ?? '不存在'}），`
+            + '保留较新的状态、未回滚覆盖；请 task_describe 核对后再决定是否重试。',
+        };
+      }
+      return { ok: false, text: `续跑失败：原生续跑通道投递报错（${whyFull}）。**回滚写库也失败了，请用 task_describe 核对 ${tid} 的实际状态**。` };
+    }
+
+    // 投递成功才算真续上：此时才记 task.reopened（失败路径只有 attempt + failed）。
+    emitEvent(null, tid, 'task.reopened', 'model', `from=${prev.status} reopen#${reopenCount} channel=${channel}`);
+    mustPurge();
+    d.insertMessage({
+      messageId: mid,
+      taskId: tid,
+      sender: 'user',
+      content: safeContent.slice(0, 500),
+      idempotencyKey: checkKey,
+      status: 'delivered',
+      channel,
+      createdAt: Date.now(),
+      deliveredAt: Date.now(),
+    });
+    emitEvent(null, tid, 'task.message_appended', 'model', `delivered(reopen/${channel}): ${safeContent.slice(0, 80)}`);
+    log(`续跑：${tid} ${prev.status} → running（${channel}，reopen#${reopenCount}）`);
+    return {
+      ok: true,
+      text: `已续跑：任务 ${tid} 从 ${prev.status} 回到 running（第 ${reopenCount} 次，deadline ${LIMITS.timeoutMinutes} 分钟后，通道 ${channel}；${mid}）。`
+        + '这次再结束会正常结算一次，不会因旧的 disposed/end 记录重复判 lost。',
+    };
   }
 
   const disposers = [
@@ -1940,7 +2216,7 @@ export function apply(ctx, config) {
     // ---------------------------------------------------------------------
     ctx.tools.register({
       name: 'task_append_message',
-      description: '向运行中的后台任务追加指令。subagent：经原生通道投递（下一可接收时机处理，不打断当前工具调用）；job：诚实拒绝——原生无 stdin 写端，请记录为后续步骤或转交所属 subagent。',
+      description: '向运行中的后台任务追加指令。subagent：经原生通道投递（下一可接收时机处理，不打断当前工具调用）；job：诚实拒绝——原生无 stdin 写端，请记录为后续步骤或转交所属 subagent。已终态的任务传 reopen:true 可续跑（重新占一个并发额度）。',
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1949,6 +2225,7 @@ export function apply(ctx, config) {
           content: { type: 'string' },
           idempotencyKey: { type: 'string', description: '幂等键：同键重复提交只投一次（任务书 11.1）' },
           mode: { type: 'string', enum: ['next-turn', 'next-step'], description: 'next-turn 常规追加；next-step 紧急修正' },
+          reopen: { type: 'boolean', description: '任务已终态时是否续跑：true = 把任务打回 running 再投这条指令（只 subagent；重新占一个并发额度；原生续不上则保持终态并拒绝）。默认 false。' },
         },
         required: ['taskId', 'content'],
       },
@@ -1963,8 +2240,11 @@ export function apply(ctx, config) {
         if (!own.ok) return { ok: false, text: `任务不存在：${args?.taskId}` };
         // 终态任务不投递（审计 P2-4）：可续聊子代理可能还驻留内存，
         // followup 会把它唤醒跑新一轮，而台账停在 succeeded，两边对不上。
+        // reopen 分支（feat/reopen-terminal-task）：显式 reopen:true 才允许——先打回 running，再投这条；
+        // 续不上就保持原终态（见 reopenTerminalTask 的失败面）。
         if (TERMINAL.has(row.status)) {
-          return { ok: false, text: `任务已终态（${row.status}），不再投递指令。要续跑请新建任务。` };
+          if (args?.reopen === true) return reopenTerminalTask(row, args, exec);
+          return { ok: false, text: `任务已终态（${row.status}），不再投递指令。要续跑请传 reopen: true（会先打回 running，并重新占一个并发额度）。` };
         }
         if (row.status === 'cancel_requested') {
           return { ok: false, text: `任务正在取消中（cancel_requested），不再投递新指令。` };
@@ -1987,7 +2267,10 @@ export function apply(ctx, config) {
         //   只有 delivered / cancelled 才算真正发生过、不该再投；
         //   pending / undeliverable 是「还没成」的状态，应该允许重试。
         const autoKey = `msg:${tid}:user:${fnv1a(content)}`;
-        const checkKey = idem || autoKey;
+        // 幂等键带 epoch：续跑会开新一轮，上一轮已经投过的同一句话不该把这一轮吞掉。
+        // epoch 0 的键与原版逐字相同，没续跑过的任务零变化。
+        const epochNow = Number(row.labels?.reopenCount) || 0;
+        const checkKey = epochNow > 0 ? `${idem || autoKey}#e${epochNow}` : (idem || autoKey);
         const prior = d.listMessages(tid).filter((m) => m.idempotencyKey === checkKey);
         const settled = prior.find((m) => m.status === 'delivered' || m.status === 'cancelled');
         if (settled) {

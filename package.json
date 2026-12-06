@@ -27,7 +27,7 @@
     "docs/"
   ],
   "scripts": {
-    "test": "node tests/regression.mjs && node tests/downstream-patches.mjs && node tests/v020.mjs && node tests/bugfixes.mjs",
+    "test": "node tests/regression.mjs && node tests/downstream-patches.mjs && node tests/v020.mjs && node tests/bugfixes.mjs && node tests/reopen.mjs",
     "test:fake": "node tests/fakebackend/run-all.mjs",
     "test:all": "npm run test && npm run test:fake"
   }

@@ -47,7 +47,7 @@
 | `task_register_delegation` | 把宿主原生建出来的子代理**绑**进台账 | 只有 `subagent` 要绑 |
 | `task_list` | 看有哪些在跑；带 `{all:true}` 连最近 50 条终态一起看 | 每次开口前扫一眼 |
 | `task_describe` | 看某一个：状态、阶段、最近 5 条事件、结果或错误摘要 | 有人问「跑到哪了」 |
-| `task_append_message` | 追加指令。默认 `next-turn`（排队）；显式 `next-step` 才当场插队 | 中途改要求 |
+| `task_append_message` | 追加指令。默认 `next-turn`（排队）；显式 `next-step` 才当场插队；已终态的 subagent 传 `reopen:true` 可续跑 | 中途改要求 |
 | `task_cancel` | 取消。先记 `cancel_requested`，执行器确认后才 `cancelled` | 过了归期还停着 |
 | `task_context` | 任务级共享上下文：阶段、关键决策、改过的文件、待办 | 被插断、重启、换人接手 |
 
@@ -65,9 +65,20 @@
 
 活动态五个：`queued`（排着）、`starting`（正在起）、`running`（在跑）、`waiting_input`（等你回话）、`cancel_requested`（取消已请求、还没确认）。
 
-终态四个，**不可逆**：`succeeded`、`failed`、`cancelled`、`lost`。
+终态四个，**默认不可逆**：`succeeded`、`failed`、`cancelled`、`lost`。唯一的例外是显式 `task_append_message { reopen:true }`：它把 subagent 任务打回 `running`，不是「状态自己会变回去」，见下面「终态续跑」。
 
 「以台账为准」的意思是：只有 `succeeded` 才算结束；`running` 只保证「它没被结算」，**不保证它真的在跑**——后面判活那一节讲为什么。
+
+### 终态续跑：`reopen`（仅 subagent）
+
+一条子代理任务落了终态，但你发现它还有得聊（比如还有一份没跑完的方案、或者 `lost` 只是瞬时查不到），不用新建任务重跑：`task_append_message {taskId, content, reopen:true}`。
+
+- **能续的状态**：`succeeded` / `failed` / `cancelled` / `lost` 都可以试，但试不等于成——真正的判据是原生那头还续不续得上。
+- **两条续跑通道**：① 子代理跑完了但 agent 还驻留 → 跟活动态追加一样走 `followup`（`next-step` 走 `steer`）；② agent 已销毁但会话可冷恢复 → 走宿主 `ctx.subagents.sendMessage`，由 DSH 按持久化会话把目标恢复起来。宿主报 `NOT_RESUMABLE`（一次性 / 外部 / 描述符缺失的子代理）就是续不上。
+- **续不上就拒**：没有 `nativeSessionId`、原生已销毁且不可续、投递报错——状态**保持原终态**，只留 `task.reopen_attempt` + `task.reopen_failed` 两条事件，不会有「一半 running 一半终态」。
+- **限额**：reopen 等于重新占一个并发额度，和建任务同一套 `global` / `perOwner` 计数，满了就拒；先腾一个额度再续。
+- **`lost` 的额外含义**：能续的前提是原生会话还在、还能冷恢复。查无此人就拒，不会把一条已经找不到的任务「点活」。
+- **防重复结算**：翻状态时会撤掉这个 sid 上旧的 `agent/disposed` 复核定时器、清掉早到 `subagent/end` 缓存；续起来这一跑再结束时只结算一次，不会被旧记录重复判 `lost`。
 
 ### 板子：四件工具
 
