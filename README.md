@@ -157,7 +157,7 @@ background jobs unavailable: no job controller serves this agent
 
 ## 六、已知限制
 
-1. **重启 DSH 后，正在跑的 job 会丢。** `dsh-jobs-local` 是纯内存的，宿主一死作业就没了。台账会把它标成 `lost`——不假装还在跑，但任务本身要重起。
+1. **启动时按原生状态对账。** 原生 Job 已经 `completed` 或 `succeeded` 时，台账会识别为成功。宿主重启后，内存注册表中已找不到的作业会被标为 `lost`。子代理续跑后的前 30 秒内，`task_list` 不累计探活失败次数。
 2. **不自动劫持命令。** 插件只在系统提示里写了「默认扔后台」的判据，决定权在模型手里。不做「看到 `npm test` 就偷偷改成后台」——技术上只能取消+重建，模型会拿不到结果、以为命令失败了，那比不做更糟。
 3. **Windows 主要路径实测过。** GBK 解码、`taskkill /T` 这些都有平台分支，Linux / macOS 没测。
 4. **数据是一个 SQLite 库**：`~/.dsh/background-task-coordinator/<profile>/tasks.db`（WAL 模式）。可以直接看（`node:sqlite` 或任意 sqlite3 客户端）、直接删——删了下次启动重建空账，不影响 DSH。
@@ -166,7 +166,7 @@ background jobs unavailable: no job controller serves this agent
 
    **落盘脱敏与旧 JSON 清理（0.2.4）**：写进 SQLite 的命令目标、已落盘追加指令、上下文与事件流水会自动对常见内联凭据（`KEY=`/`TOKEN=`/`PASSWORD=`、`Bearer`、`sk-`/`ghp_`/`AKIA`、`--token`、URL 密码）脱敏（不影响实际运行参数）；旧版 `tasks.json` 迁入并 checkpoint 落盘后直接删除源文件，并清理历史遗留的 `tasks.json.migrated` 明文副本。
 
-5. **限额与超时可配**，三层来源，后者盖前者：内置默认 → `cordis.patch.yml` 的 `config` → 环境变量 `DSH_COORD_LIMITS`（JSON）。
+5. **限额与超时可配**。每个实例加载时依次读取内置默认值、`cordis.patch.yml` 的 `config` 和环境变量 `DSH_COORD_LIMITS`（JSON）。后者覆盖前者，修改后重新加载插件生效。
 
    ```yaml
    config:
@@ -178,6 +178,8 @@ background jobs unavailable: no job controller serves this agent
    超限额的建任务请求被明确拒绝（不绕过）；过 deadline 的活动任务先请求取消，等执行器确认后落终态。配置里写了垃圾值（字符串、空、对象）一律退回默认，不会让定时器退化成死循环。
 
 6. **台账会自动清理**。0.2.0 之前 `purgeHistoryOlderThan()` 定义了却从没被调用，台账只增不减——到 500 条之后，结算事件会开始永久丢失。现在维护循环每轮顺带清一次，保留天数见上。
+
+7. **有明确归属的任务默认只允许所属会话访问。** 宿主缺少 `exec.agent` 时仍可创建任务。只有在可信的单用户环境中，旧宿主确实需要无身份查询和取消时，才建议在插件 `config` 中设置 `allowAgentlessDescribeCancel: true`。这会允许缺少 `exec.agent` 的调用者凭任务 ID 查看详情和请求取消，列表、上下文、追加和登记仍校验归属。
 
 ---
 

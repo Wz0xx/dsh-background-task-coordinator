@@ -1330,7 +1330,8 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     on(ev, fn) { listeners[ev] = fn; return () => {}; },
   });
 
-  const dispose = mod.default.apply(ctx, { global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30 });
+  // 20.4 / 20.6 专门验证旧宿主缺失 exec.agent 时的调用契约，显式开启兼容。
+  const dispose = mod.default.apply(ctx, { allowAgentlessDescribeCancel: true, global: 20, perOwner: 20, timeoutMinutes: 120, sweepSeconds: 600, retentionDays: 30 });
   const dbp = path.join(home, '.dsh', 'background-task-coordinator', 'v024', 'tasks.db');
   const { DatabaseSync } = await import('node:sqlite');
   const get1 = (sql, ...a) => { const ro = new DatabaseSync(dbp, { readOnly: true }); const v = ro.prepare(sql).get(...a); ro.close(); return v; };
@@ -1470,7 +1471,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     get1("SELECT owner_session_id FROM tasks WHERE id=?", tSO)?.owner_session_id === 'sess-only-99',
     get1("SELECT owner_session_id FROM tasks WHERE id=?", tSO)?.owner_session_id);
 
-  // 20.9 dispose() 后清掉 ACTIVE_CTX，不会再往旧 ctx 发通知；且超时清账能收掉无 sessionId 的 subagent
+  // 20.9 dispose() 后释放实例资源，超时清账能收掉无 sessionId 的 subagent
   dispose();
 
   // 新启一个 sweepSeconds=1 的实例专门验证超时清账收尾 + dispose 清理
@@ -1508,10 +1509,10 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
     `status=${stOT} inbox=${inbox2.length}`);
 
   dispose2();
-  // 静态核对 dispose 确实清掉了 ACTIVE_CTX（模块级变量不暴露给外部）
+  // ctx 只存在于 apply 闭包内，卸载时关闭本实例的数据库和缓存。
   const idxSrc = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
-  ok('20.9b dispose() 清理 ACTIVE_CTX / missStreak / earlyEnds',
-    /ACTIVE_CTX\s*=\s*null/.test(idxSrc) && /missStreak\.clear\(\)/.test(idxSrc) && /earlyEnds\.clear\(\)/.test(idxSrc),
+  ok('20.9b 无模块级 ACTIVE_CTX，dispose() 关闭实例库并清理 missStreak / earlyEnds',
+    !idxSrc.includes('ACTIVE_CTX') && idxSrc.includes('sqlite?.close()') && /missStreak\.clear\(\)/.test(idxSrc) && /earlyEnds\.clear\(\)/.test(idxSrc),
     'checked');
 
   if (saved.U !== undefined) process.env.USERPROFILE = saved.U;
@@ -2082,7 +2083,7 @@ const rm = (p) => { try { fs.rmSync(p, { recursive: true, force: true, maxRetrie
 {
   const src = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
   const s0 = src.indexOf('function resolveDataDir(configHint) {');
-  const s1 = src.indexOf('function dataDir(configHint) {');
+  const s1 = src.indexOf('const SENSITIVE_ENV_RE', s0);
   if (s0 < 0 || s1 < 0) throw new Error('resolveDataDir 未找到');
   const mkResolve = new Function(
     'path', 'os', 'createHash', 'home', 'baseRoot', 'sanitize', 'shortHash', 'samePath',
