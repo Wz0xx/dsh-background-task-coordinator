@@ -17,6 +17,13 @@
  * @param {object} ctx Cordis 上下文
  * @returns {object|null}
  */
+function makeResolveSignal(timeoutMs = 10_000) {
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    return AbortSignal.timeout(timeoutMs);
+  }
+  return typeof AbortController !== 'undefined' ? new AbortController().signal : undefined;
+}
+
 export function getSubagentsService(ctx) {
   // 只走 ctx.get()：cordis 4.x 里直取未 inject 的属性会抛
   // `cannot get property "subagents" without inject`，而 subagents 不在本插件的
@@ -150,7 +157,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       }
       try {
         const rawList = typeof sub.listDescendants === 'function'
-          ? await sub.listDescendants(parentStr)
+          ? await sub.listDescendants(parentStr, makeResolveSignal())
           : await sub.listChildren(parentStr);
         const list = Array.isArray(rawList) ? rawList : [];
         if (list.some((k) => k && String(k.id) === String(candidateSid))) {
@@ -160,7 +167,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
         // list 查询失败时：若 resolveName 或已正向确权的父会话元数据可证实归属则放行，否则 fail-closed
         if (canResolve && caller) {
           try {
-            const r = await sub.resolveName(caller, name);
+            const r = await sub.resolveName(caller, name, makeResolveSignal());
             if (r && String(r) !== name && String(r) === String(candidateSid)) {
               return { ok: true, verified: true };
             }
@@ -172,7 +179,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       // 不在子列表中：再给 resolveName 一次机会（兼容 listChildren 只列直接子级或已裁剪结束项）
       if (canResolve && caller) {
         try {
-          const r = await sub.resolveName(caller, name);
+          const r = await sub.resolveName(caller, name, makeResolveSignal());
           if (r && String(r) !== name && String(r) === String(candidateSid)) {
             return { ok: true, verified: true };
           }
@@ -187,7 +194,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       return { ok: false, verified: false, reason: '缺少调用者身份，无法通过 resolveName 核验子代理归属' };
     }
     try {
-      const r = await sub.resolveName(caller, name);
+      const r = await sub.resolveName(caller, name, makeResolveSignal());
       if (r && String(r) !== name) {
         if (String(r) === String(candidateSid)) return { ok: true, verified: true };
         return { ok: false, verified: false, reason: `给定会话 ${candidateSid} 与当前会话解析出的 ${name}（${r}）不一致` };
@@ -215,10 +222,10 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
 
   if (!sub) return { sid: null, rejected: false, verified: false };
 
-  // ---- 路径一：0.2.2+ 的 resolveName（按调用者作用域解析名字） ----
+  // ---- 路径一：0.2.2+ / 0.3.0 的 resolveName（按调用者作用域解析名字） ----
   if (typeof sub.resolveName === 'function' && caller) {
     try {
-      const sid = await sub.resolveName(caller, name);
+      const sid = await sub.resolveName(caller, name, makeResolveSignal());
       // resolveName 对「不是名字的单个 token」会原样返回该 token，相等等于没解析出来；同时防自指。
       if (sid && String(sid) !== name && (!parentStr || String(sid) !== parentStr)) {
         const resolved = String(sid);
@@ -229,7 +236,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
     } catch { /* 落到路径二 */ }
   }
 
-  // ---- 路径二：0.2.1 的 listChildren（只扫当前父会话的子级目录，按 label 匹配） ----
+  // ---- 路径二：0.2.1 的 listChildren / 0.3.0 的 listDescendants ----
   if (typeof sub.listChildren === 'function' && hasRealParent) {
     try {
       const kids = await sub.listChildren(parentStr);
@@ -237,6 +244,32 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       if (hits.length > 0) {
         if (hits.length > 1) {
           hits.sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
+        }
+        const resolved = String(hits[0].id);
+        if (resolved !== parentStr) {
+          const meta = checkMetadataParent(resolved);
+          if (!meta.ok) return { sid: null, rejected: true, verified: false, reason: meta.reason };
+          return { sid: resolved, rejected: false, verified: true };
+        }
+      }
+    } catch { /* 拿不到就 null */ }
+  } else if (typeof sub.listDescendants === 'function' && hasRealParent) {
+    try {
+      const raw = await sub.listDescendants(parentStr, makeResolveSignal());
+      const kids = (Array.isArray(raw) ? raw : []).filter((k) => k && k.kind !== 'diagnostic' && k.id);
+      const hits = kids.filter((k) => (
+        String(k.name ?? '') === name
+        || String(k.path ?? '') === name
+        || String(k.label ?? '') === name
+      ));
+      if (hits.length > 0) {
+        if (hits.length > 1) {
+          const score = (k) => (String(k.path ?? '') === name || String(k.name ?? '') === name ? 2 : 1);
+          hits.sort((a, b) => (
+            score(b) - score(a)
+            || Number(a.depth ?? 99) - Number(b.depth ?? 99)
+            || Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0)
+          ));
         }
         const resolved = String(hits[0].id);
         if (resolved !== parentStr) {
@@ -267,13 +300,14 @@ export async function resolveSubagentSessionId(ctx, agentName, caller, given) {
 
 /**
  * 探测本机是否支持各条反查路径（启动自检用）。
- * @returns {{resolveName: 'supported'|'unsupported', listChildren: 'supported'|'unsupported'}}
+ * @returns {{resolveName: 'supported'|'unsupported', listChildren: 'supported'|'unsupported', listDescendants: 'supported'|'unsupported'}}
  */
 export function probeSubagentCapabilities(ctx) {
   const sub = getSubagentsService(ctx);
   return {
     resolveName: typeof sub?.resolveName === 'function' ? 'supported' : 'unsupported',
     listChildren: typeof sub?.listChildren === 'function' ? 'supported' : 'unsupported',
+    listDescendants: typeof sub?.listDescendants === 'function' ? 'supported' : 'unsupported',
   };
 }
 

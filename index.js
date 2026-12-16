@@ -699,9 +699,17 @@ export function apply(ctx, config) {
 
   // ---------------------------------------------------------------------
   // 系统提示：教模型什么时候用这些工具（任务书阶段 2 的后半）
+  // DSH 0.3.0+（存在 ctx.tools.setRoot）改走 ToolDefinition.guidance：
+  // 随工具可调用性自动显隐（Chat 模式自动隐藏、PTC/Native 按根可见）。
   // ---------------------------------------------------------------------
+  const supportsToolGuidance = typeof ctx.tools?.setRoot === 'function';
+  const TOOL_GUIDANCE = supportsToolGuidance
+    ? { section: 'tool-jobs-background-tasks', order: 'TOOL_JOBS', text: PROMPT_TEXT }
+    : undefined;
   let offPrompt = null;
-  if (typeof ctx.systemPrompt?.section === 'function') {
+  if (supportsToolGuidance) {
+    log('系统提示已绑定工具 guidance（section=tool-jobs-background-tasks，order=TOOL_JOBS）');
+  } else if (typeof ctx.systemPrompt?.section === 'function') {
     try {
       const order = typeof ctx.systemPrompt.getSectionOrder === 'function'
         ? ctx.systemPrompt.getSectionOrder('TOOL_JOBS')
@@ -1214,6 +1222,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_create',
       description: '创建后台任务。type=job：objective 第一行必须是可执行命令（如 npm run build），协调器经 ctx.jobs 后台启动，立即返回 taskId；type=subagent：AI 长任务——前台先用原生 subagent 工具创建子代理，拿到 agentId 后调 task_register_delegation 绑定。运行期间前台照常聊天。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1742,6 +1751,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_list',
       description: '列出后台任务（默认只看活动中的）。状态是协调器投影；原生事实以 DSH Agent/Job 为准。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1810,6 +1820,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_describe',
       description: '查单个后台任务的详情：状态、阶段、最近事件、结果/错误摘要。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -1924,6 +1935,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_register_delegation',
       description: '把已创建的 subagent 绑定到任务：创建 subagent 时原生返回的 agentId/sessionId 在这里登记，任务进入 running。之后可用 task_append_message 向它递指令（经原生 send_message 通道）。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2133,6 +2145,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_append_message',
       description: '向运行中的后台任务追加指令。subagent：经原生通道投递（下一可接收时机处理，不打断当前工具调用）；job：诚实拒绝——原生无 stdin 写端，请记录为后续步骤或转交所属 subagent。已终态的任务传 reopen:true 可续跑（重新占一个并发额度）。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2371,6 +2384,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_cancel',
       description: '取消后台任务。job：调原生 kill 并确认终态；subagent：调原生 interrupt_agent。取消后更新台账并通知。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2623,6 +2637,7 @@ export function apply(ctx, config) {
     ctx.tools.register({
       name: 'task_context',
       description: '读写后台任务的共享上下文：阶段、关键决策、改动过的文件、待办。不传内容字段就是读；传了就覆盖写（版本号 +1）。',
+      ...(TOOL_GUIDANCE ? { guidance: TOOL_GUIDANCE } : {}),
       parameters: {
         type: 'object',
         additionalProperties: false,
@@ -2786,6 +2801,7 @@ export function apply(ctx, config) {
           text: [
             `jobs 候选：${JSON.stringify(jobsProbe)}`,
             `服务探测：${JSON.stringify(probe, null, 1)}`,
+            `compat 实时：${JSON.stringify(buildCompatReport())}`,
           ].join('\n'),
         };
       },
@@ -2800,18 +2816,11 @@ export function apply(ctx, config) {
   // subagent.resolve_name 是 0.2.2 才有的：本机 0.2.1-rc.4 上是 unsupported，
   // 那条路走 list_children 降级 —— 报告里写清楚，省得下次再猜。
   // -------------------------------------------------------------------------
-  let compatReport = null;
-  try {
-    // 探测单个能力：读属性本身也可能抛（受控代理），一项抛不该拖垮整份报告。
+  function buildCompatReport() {
     const has = (fn) => {
       try { return fn() ? 'supported' : 'unsupported'; } catch { return 'unsupported'; }
     };
     const subCaps = probeSubagentCapabilities(ctx);
-    // caps 的每一项都带 required 标记：
-    //   required = 缺了插件核心功能就不能用（→ overallStatus 判 incompatible）
-    //   optional = 缺了只是少一条路（→ 记进 degraded，但不影响 overallStatus）
-    // 0.1.5 的错误是把「任何一项 unsupported」都算 degraded，导致 0.2.2 上恒 degraded
-    // ——一个永远亮的告警等于没有告警（2026-11-27 反馈 §2）。
     const caps = {
       'job.start': { status: has(() => typeof ctx.jobs?.start === 'function'), required: true },
       'job.inspect': { status: has(() => typeof ctx.jobs?.get === 'function' && typeof ctx.jobs?.readAt === 'function'), required: true },
@@ -2821,68 +2830,63 @@ export function apply(ctx, config) {
       'agent.get': { status: has(() => typeof ctx.agents?.get === 'function'), required: true },
       'subagent.resolve_name': { status: subCaps.resolveName, required: false },
       'subagent.list_children': { status: subCaps.listChildren, required: false },
-      // 这三项必须走 ctx.get()：直取会在 cordis 4.x 抛 `without inject`。
-      //
-      // 0.2.6 关键修正：**必须传 strict=false**。
-      // 宿主 Context.get 的原文（从 app.asar 读出来）：
-      //     get(name, strict = true) { return getTraceable(this.ctx, this._getImpl(name, strict)?.value); }
-      //     _getImpl(name, strict = true) {
-      //       const impl = key && this.store[key];
-      //       if (!impl) return;
-      //       if (strict && impl.fiber.state !== 2) return;   // ← ACTIVE = 2
-      //       return impl;
-      //     }
-      // 也就是说：**strategy=true 时只返回 fiber 已 ACTIVE 的服务**。
-      // workingDirectory / sandbox / sandboxPolicy 这三个恰好是本插件没 inject 的服务，
-      // 加载时序上它们的 fiber 未进入 ACTIVE —— 于是 ctx.get(name) 返回 undefined，
-      // 自检报 unsupported，而这个「不支持」是假的：服务确实存在（cordis inspect 验过）。
-      //
-      // 日志证据：这三个**同时** unsupported，而它们正是没 inject 的那三个；
-      // inject 过的 jobs/agents/tools 全部 supported。这不是巧合。
+      'subagent.list_descendants': { status: subCaps.listDescendants, required: false },
       'sandbox.confine': { status: has(() => typeof ctx.get?.('sandbox', false)?.confine === 'function'), required: false },
       'sandbox.policy': { status: has(() => typeof ctx.get?.('sandboxPolicy', false)?.resolve === 'function'), required: false },
       'working_directory': { status: has(() => typeof ctx.get?.('workingDirectory', false)?.ensure === 'function'), required: true },
       'system_prompt.section': { status: has(() => typeof ctx.systemPrompt?.section === 'function'), required: false },
     };
-
-    // 组合能力：subagent 结算只要有**任意一条**反查路即可（resolve_name 或 list_children，OR 关系）。
-    // 单独看 list_children 是 unsupported 不代表降级 —— 它只是 0.2.1 的降级路径。
     const canResolveByOurselves = caps['subagent.resolve_name'].status === 'supported'
-      || caps['subagent.list_children'].status === 'supported';
+      || caps['subagent.list_children'].status === 'supported'
+      || caps['subagent.list_descendants'].status === 'supported';
     caps['subagent.settle_resolve'] = {
       status: canResolveByOurselves ? 'supported' : 'unsupported',
       required: false,
     };
-
     const missingRequired = Object.entries(caps)
       .filter(([, c]) => c.required && c.status !== 'supported')
       .map(([k]) => k);
-    // degraded 只算「非必需且确实缺」的。
-    // 但 resolve_name / list_children 是 OR 关系的一对手段：只要有一条能用就不算降级，
-    // 单独把另一条报成 degraded 就是误报（0.2.2 上必然如此 → 恒 degraded → 告警失效）。
-    const orGroup = new Set(['subagent.resolve_name', 'subagent.list_children', 'subagent.settle_resolve']);
+    const orGroup = new Set(['subagent.resolve_name', 'subagent.list_children', 'subagent.list_descendants', 'subagent.settle_resolve']);
     const degraded = Object.entries(caps)
       .filter(([k, c]) => {
         if (c.required || c.status === 'supported') return false;
-        if (orGroup.has(k)) return !canResolveByOurselves; // 整组一起判，不单独报
+        if (orGroup.has(k)) return !canResolveByOurselves;
         return true;
       })
       .map(([k]) => k);
-
-    compatReport = {
+    return {
       overallStatus: missingRequired.length ? 'incompatible' : degraded.length ? 'degraded' : 'compatible',
       missingRequired,
       degraded,
       caps: Object.fromEntries(Object.entries(caps).map(([k, c]) => [k, c.status])),
       requiredFlags: Object.fromEntries(Object.entries(caps).filter(([, c]) => c.required).map(([k]) => [k, true])),
     };
-    // 日志直接序列化对象本身，避免手写字段名和对象字段名对不上（overallStatus vs status）。
+  }
+
+  let compatReport = null;
+  try {
+    compatReport = buildCompatReport();
     log(`compat: ${JSON.stringify(compatReport)}`);
-    if (missingRequired.length) {
-      log(`compat 警告：必需能力缺失（${missingRequired.join('、')}），相关任务类型将无法使用。`);
+    if (compatReport.missingRequired.length) {
+      log(`compat 警告：必需能力缺失（${compatReport.missingRequired.join('、')}），相关任务类型将无法使用。`);
     }
-    if (!canResolveByOurselves) {
-      log('compat 提示：resolve_name 与 list_children 都不可用，subagent 结算只能靠 task_list 探活兜底。');
+    if (compatReport.caps['subagent.settle_resolve'] !== 'supported') {
+      log('compat 提示：resolve_name 与 list_children/list_descendants 都不可用，subagent 结算只能靠 task_list 探活兜底。');
+      if (typeof ctx.inject === 'function') {
+        try {
+          const offLateSub = ctx.inject(['subagents'], () => {
+            if (pluginDisposed) return;
+            try {
+              const next = buildCompatReport();
+              if (next) {
+                compatReport = next;
+                log(`subagents 服务已就绪，刷新 compat: ${JSON.stringify(compatReport)}`);
+              }
+            } catch { /* best-effort */ }
+          });
+          if (typeof offLateSub === 'function') disposers.push(offLateSub);
+        } catch { /* mock ctx without inject() */ }
+      }
     }
   } catch (e) {
     log(`compat 检测失败（不阻塞）：${String(e).slice(0, 160)}`);
@@ -3011,7 +3015,16 @@ export function apply(ctx, config) {
   try {
     const offEnd = ctx.on('subagent/end', (info) => {
       if (pluginDisposed) return;
-      log(`subagent/end：${JSON.stringify(info).slice(0, 400)}`);
+      const endSummary = info && typeof info === 'object'
+        ? {
+            runId: info.runId,
+            provider: info.provider,
+            id: info.id ?? info.sessionId ?? info.childId ?? info.agentId,
+            local: info.local,
+            stopReason: info.stopReason,
+          }
+        : info;
+      log(`subagent/end：${JSON.stringify(endSummary).slice(0, 400)}`);
       // SubagentRunEndInfo 原文只带 { runId, provider, id: SessionId, local, stopReason }：
       // 没有 sessionId / agentId / childId。前三个兜底恒 undefined，最终落 info.id。
       const id = info?.sessionId ?? info?.childId ?? info?.agentId ?? info?.id;
