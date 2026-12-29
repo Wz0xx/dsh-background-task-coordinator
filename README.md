@@ -2,7 +2,9 @@
 
 给 DSH（DeepSeek Harness）加一层任务台账：**长活扔后台跑，前台照常聊天。**
 
-> **装前必读**：本插件会通过 `ctx.systemPrompt.section` **往系统提示里插入一段**（约 15 行，内容是「什么时候该把活扔后台」）——它不是纯工具插件，装上后宿主 agent 的行为会变（长命令默认进后台）。不接受的话别装。
+> **0.2.17 · [多版本验收与升级说明](docs/release-notes-0.2.17.md)**：覆盖 Harness 0.2.3-alpha.4 至 0.4.0-rc.2 的 12 个发布版本，另测三版 DSH Desktop。修复外部子代理被误判为 `lost`、取消未送达、Web 与桌面共用台账的问题。
+
+> **装前必读**：本插件会提示模型何时使用后台任务。支持工具指引的宿主使用 `ToolDefinition.guidance`，旧宿主回退到 `ctx.systemPrompt.section`；这会影响长命令的处理方式。
 
 > [!TIP]
 > **新手 / 实战必读攻略**：[《任务系统攻略：怎么给自己那只 AI 派活》](docs/task-system-guide-zh-20261130.md)（由 `@myh157862` 贡献 PR #3）
@@ -91,7 +93,7 @@ background jobs unavailable: no job controller serves this agent
    node "<pnpm.mjs 路径>" install --ignore-scripts
    ```
 
-4. 完全退出 DSH，再打开。
+4. 按方式一第 4 步挂入组合（已通过 `dsh.profile.bundles` 加载时不要重复添加），完全退出 DSH，再打开。
 
 ---
 
@@ -122,7 +124,7 @@ background jobs unavailable: no job controller serves this agent
 | 「这个构建跑一下」 | 直接建后台任务，不让你等 |
 | 「刚才那个跑到哪了」 | 查台账，报阶段和进度 |
 | 「别跑那个了，改成测这一条」 | 追加指令：子代理能收到；后台命令收不到会如实说 |
-| 「全部停掉」 | 取消，按进程树杀，不留残余 |
+| 「全部停掉」 | 请求原生取消，按宿主回执确认结果 |
 
 ### 八个工具（7 任务 + 1 诊断）
 
@@ -162,7 +164,7 @@ background jobs unavailable: no job controller serves this agent
 3. **Windows 主要路径实测过。** GBK 解码、`taskkill /T` 这些都有平台分支，Linux / macOS 没测。
 4. **数据是一个 SQLite 库**：`~/.dsh/background-task-coordinator/<profile>/tasks.db`（WAL 模式）。可以直接看（`node:sqlite` 或任意 sqlite3 客户端）、直接删——删了下次启动重建空账，不影响 DSH。
 
-   **0.2.0 起按 profile 隔离，0.2.4 合入 `config.profile` 支持并防同名 profile 串库。** 优先级：① `cordis.patch.yml` 中的 `config.profile` / `config.profileName`（解决部分机器 host 子进程读不到 `DSH_PROFILE*` 环境变量的问题）→ ② `DSH_PROFILE_DIR`（位于默认 `~/.dsh/profiles/<name>` 下沿用 `<name>`；来自不同根目录、自定义 `DSH_HOME` 或清洗截断后的名字自动附带 8 位 SHA-256 路径指纹 `<name>-<hash>`）→ ③ `DSH_PROFILE` / `DSH_PROFILE_NAME` → ④ `default`。启动时会打印 `台账目录：...（来源：...）`，POSIX 下目录自动收紧为 `0700`、库文件为 `0600`。
+   **按 profile 隔离。** 优先级：`config.profile` / `profileName` → 宿主 `profileContext.dir` 或 `DSH_PROFILE_DIR` → 宿主 profile 名或 `DSH_PROFILE` / `DSH_PROFILE_NAME` → `config.fallbackProfile` 或 `default`。非标准路径或清洗过的名称会加 8 位路径指纹。已有显式 `profile: desktop` 仍然优先；跨 profile 复用同一补丁时请改为 `fallbackProfile: desktop`，并在启动日志核对台账目录。
 
    **落盘脱敏与旧 JSON 清理（0.2.4）**：写进 SQLite 的命令目标、已落盘追加指令、上下文与事件流水会自动对常见内联凭据（`KEY=`/`TOKEN=`/`PASSWORD=`、`Bearer`、`sk-`/`ghp_`/`AKIA`、`--token`、URL 密码）脱敏（不影响实际运行参数）；旧版 `tasks.json` 迁入并 checkpoint 落盘后直接删除源文件，并清理历史遗留的 `tasks.json.migrated` 明文副本。
 
@@ -230,11 +232,13 @@ background jobs unavailable: no job controller serves this agent
 | 0.2.2+ | `ctx.subagents.resolveName(caller, name)` |
 | 0.2.1 | `ctx.subagents.listChildren(parentSessionId)` → 按 `label` 匹配 |
 
-两条都拿不到时，`nativeSessionId` 留 `null`（**绝不把 agent 名字当会话 id 落库**），`task_register_delegation` 的返回文本会明说「结算靠兜底」；这种任务的终态改由 `task_list` 探活兜底落 `lost`。
+新宿主还会按直接父会话过滤 `listDescendants`，跳过诊断行和其他分支。未确认归属时，`nativeSessionId` 留 `null`（**绝不把 agent 名字当会话 id 落库**），`task_register_delegation` 的返回文本会明说「结算靠兜底」；这种任务的终态改由 `task_list` 探活兜底落 `lost`。
 
 ---
 
 ## 九、兼容性
+
+- **0.2.17**：[Harness 0.3 / 0.4 兼容矩阵、回归命令与行为边界](docs/release-notes-0.2.17.md)。以下保留早期版本的历史验证记录。
 
 - **DSH 0.2.1-rc.4：全链路实测**（docs/A01-A14验收报告-20261125.md：建 job / 建并绑定 subagent / 查状态 / 读输出 / 取消 / 追加指令 / 限额 / 截断 / 重启对账，14 项）
 - **DSH 0.2.2-rc3：适配**（0.1.3 起）。0.2.2 收紧了 job 注册表的 owner 校验（`start(spec)` 强制解析 `spec.owner` 的活 agent，且有主 job 的 kill/readAt/get 按 owner 围栏）——0.1.3 起插件按真实会话 id 传 owner 并全程带 caller。0.1.2 及更早版本在 0.2.2 上 `type=job` 会报 `no job controller serves this agent`。

@@ -126,8 +126,8 @@ ok('G0 假后端就绪', true, `port ${PORT}`)
   // 真正的 SSE 解析不在 dsh-llm-pi-ai 里，而在它依赖的 @earendil-works/pi-ai。
   // 第一次查错了文件（查 dsh-llm-pi-ai/lib/index.js，那里只有 provider 注册），
   // G3 因此误报「缺 4 个字段」——这行教训本身值得留着。
-  const asar = 'C:/Program Files/DSH NEXT/resources/app.asar'
-  const outDir = path.join(os.tmpdir(), 'asar-pi-ai')
+  const asar = process.env.DSH_ASAR || 'C:/Program Files/DSH NEXT/resources/app.asar'
+  const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'asar-pi-ai-'))
   const { execFileSync } = await import('node:child_process')
   // 优先用包内自带的 tests/tools/（打包后的包里也有），找不到才退到 room/草稿/
   // ——第一版只找 ../../草稿，包内跑就崩，这是打包缺陷。
@@ -175,6 +175,7 @@ ok('G0 假后端就绪', true, `port ${PORT}`)
   } else {
     ok('G3 适配器源码可得（用于字段核对）', false, '没能从 asar 取出 pi-ai/openai-completions')
   }
+  fs.rmSync(outDir, { recursive: true, force: true })
 }
 
 // ---------------------------------------------------------------------------

@@ -54,10 +54,10 @@ const PROMPT_TEXT = `## 后台任务
  *
  * 优先级（与 DSH host 子进程读不到环境变量的真机实测对齐）：
  *   ① `config.profile` / `config.profileName`（cordis.patch.yml 显式配置，最稳）；
- *   ② `process.env.DSH_PROFILE_DIR`（位于默认 `~/.dsh/profiles/<cleanName>` 且目录名未清洗截断时沿用 `<cleanName>`；
+ *   ② 原生 `profileContext.dir`，缺失时使用 `process.env.DSH_PROFILE_DIR`（位于默认 `~/.dsh/profiles/<cleanName>` 且目录名未清洗截断时沿用 `<cleanName>`；
  *      其他根目录/world 或清洗截断后的名字附带 8 位 SHA-256 路径指纹 `<cleanName>-<hash8>`，避免同名 profile 串库）；
  *   ③ `process.env.DSH_PROFILE` / `process.env.DSH_PROFILE_NAME`（配非默认 `DSH_HOME` 时同样带指纹）；
- *   ④ `default`（兜底）。
+ *   ④ `config.fallbackProfile`（仅供没有 profile 信息的旧宿主）或 `default`。
  */
 function resolveDataDir(configHint) {
   const home = os.homedir();
@@ -78,7 +78,7 @@ function resolveDataDir(configHint) {
   const samePath = (a, b) => (process.platform === 'win32'
     ? a.toLowerCase() === b.toLowerCase()
     : a === b);
-  const dshHome = String(process.env.DSH_HOME ?? '').trim();
+  const dshHome = String(configHint?.hostHome ?? process.env.DSH_HOME ?? '').trim();
   const nonStdHome = (() => {
     if (!dshHome) return null;
     const resolvedHome = path.resolve(dshHome);
@@ -97,7 +97,7 @@ function resolveDataDir(configHint) {
   }
 
   // ② env.DSH_PROFILE_DIR（带非默认根目录 8 位指纹，防不同目录下同名 profile 串库）
-  const raw = String(process.env.DSH_PROFILE_DIR ?? '').trim();
+  const raw = String(configHint?.hostDir || process.env.DSH_PROFILE_DIR || '').trim();
   if (raw) {
     const cleaned = raw.replace(/[\\/]+$/, '');
     const resolved = path.resolve(cleaned);
@@ -107,17 +107,18 @@ function resolveDataDir(configHint) {
     const dir = (samePath(path.dirname(resolved), stdProfilesRoot) && base === name)
       ? path.join(baseRoot, name)
       : path.join(baseRoot, `${name}-${shortHash(resolved)}`);
-    return { dir, source: 'env.DSH_PROFILE_DIR' };
+    return { dir, source: configHint?.hostDir ? 'profileContext.dir' : 'env.DSH_PROFILE_DIR' };
   }
 
   // ③ env.DSH_PROFILE / env.DSH_PROFILE_NAME
-  const envName = String(process.env.DSH_PROFILE ?? process.env.DSH_PROFILE_NAME ?? '').trim();
+  const envProfile = String(process.env.DSH_PROFILE ?? process.env.DSH_PROFILE_NAME ?? '').trim();
+  const envName = String(configHint?.hostName || envProfile || configHint?.fallbackProfile || '').trim();
   if (envName) {
     const tag = sanitize(envName);
     const dir = (nonStdHome || envName !== tag)
       ? path.join(baseRoot, `${tag}-${shortHash(`${nonStdHome ?? ''}\0${envName}`)}`)
       : path.join(baseRoot, tag);
-    return { dir, source: 'env.DSH_PROFILE' };
+    return { dir, source: configHint?.hostName ? 'profileContext.name' : envProfile ? 'env.DSH_PROFILE' : 'config.fallbackProfile' };
   }
 
   // ④ fallback(default)
@@ -554,7 +555,12 @@ export function apply(ctx, config) {
   const PLUGIN_CFG = (config && typeof config === 'object') ? { ...config } : {};
   const logger = typeof ctx.logger?.info === 'function' ? ctx.logger : null;
   const log = (msg) => logger?.info?.(`[task-coordinator] ${msg}`);
-  const dirInfo = resolveDataDir(PLUGIN_CFG);
+  // Access only the profile facts; never export the launcher's package-manager environment.
+  let host;
+  try { host = ctx.get?.('profileContext', false); } catch { /* legacy host */ }
+  const dirInfo = resolveDataDir({
+    ...PLUGIN_CFG, hostDir: host?.dir, hostName: host?.name, hostHome: host?.home,
+  });
   const allowAgentless = PLUGIN_CFG.allowAgentlessDescribeCancel === true;
   let pluginDisposed = false;
   let sqlite;
@@ -770,6 +776,22 @@ export function apply(ctx, config) {
   // 早到的 subagent/end（0.2.2，审计 P2-3）：key 是会话 id，值 { at, info }。
   // 子代理可能在前台调 task_register_delegation 之前就跑完，事件比绑定先到。
   const earlyEnds = new Map();
+  // External providers publish runs but never enter ctx.agents. Track only
+  // lifecycle identity, not prompts, outputs, or provider-specific handles.
+  const runs = new Map();
+  const sameParent = (run, task) => !run?.parentSessionId
+    || String(run.parentSessionId) === String(task.ownerSessionId);
+  const isExternalRun = (task) => {
+    const run = task.nativeSessionId && runs.get(String(task.nativeSessionId));
+    return run?.local === false && sameParent(run, task);
+  };
+  function interruptExternal(task, caller) {
+    const sub = getSubagentsService(ctx);
+    if (!caller || typeof sub?.interrupt !== 'function') {
+      throw new Error('缺少父代理或 subagents.interrupt，外部任务尚未中断');
+    }
+    return sub.interrupt(task.nativeSessionId, { kind: 'ancestor', agent: caller });
+  }
   // 早到的 jobs settled（registry.start 内同步触发 settled 回调时，nativeId 尚未写回台账）。
   const earlyJobEnds = new Map();
   // agent/disposed 延迟复核定时器（防止 finishDisposal 先 emit agent/disposed 再 settle subagent/end 导致抢跑误标 lost）。
@@ -820,7 +842,7 @@ export function apply(ctx, config) {
       if (t.type !== 'subagent' || !ACTIVE.has(t.status)) continue;
       if (!visible(t)) continue;
 
-      if (inReopenGrace(t, now)) {
+      if (isExternalRun(t) || inReopenGrace(t, now)) {
         clearMiss(t.id);
         continue;
       }
@@ -1310,7 +1332,17 @@ export function apply(ctx, config) {
           t.status = 'starting';
           t.stage = 'creating-executor';
           // 每个宿主 await 都可能让出执行权。失败分支也不能把已取消的任务改成 failed。
-          const stopped = () => pluginDisposed || d.getTask(id)?.status !== 'starting';
+          const stopped = () => {
+            if (pluginDisposed || d.getTask(id)?.status !== 'starting') return true;
+            if (!exec?.signal?.aborted) return false;
+            // Cancellation before handing off to jobs.start must not launch a
+            // process later, even when a host service ignores AbortSignal.
+            const now = Date.now();
+            d.updateTaskFields(id, { status: 'cancelled', currentStage: 'cancelled',
+              errorSummary: '工具调用已中止，未启动作业', updatedAt: now, completedAt: now });
+            emitEvent(null, id, 'task.cancelled', 'coordinator', '工具调用在启动期间中止');
+            return true;
+          };
           const aborted = () => ({ ok: false, text: `已中止启动（taskId=${id}，状态=${pluginDisposed ? '已卸载' : d.getTask(id)?.status}）` });
           // cwd：会话工作目录（workingDirectory 是宿主的每会话目录真源）。
           // 取不到就如实拒绝——绝不落 DSH 进程目录。
@@ -1366,8 +1398,14 @@ export function apply(ctx, config) {
             // 第一级：调用上下文里的 agent
             // 第二级：按台账 ownerSessionId 从 agents 注册表捞
             const ag = exec?.agent ?? (ownerSessionId ? svc('agents')?.get?.(ownerSessionId) : null) ?? null;
+            if (stopped()) return aborted();
+            // A host selection describes a remote execution target. This
+            // plugin's child_process executor can only run on the local host.
+            if (exec?.host || exec?.parent?.host || (ag?.session && wd?.host?.(ag.session))) {
+              throw new Error('会话选择了远程主机，本地 job 执行器不支持远程运行');
+            }
             if (ag && wd && typeof wd.ensure === 'function') {
-              cwd = await wd.ensure(ag, undefined) ?? null;
+              cwd = await wd.ensure(ag, exec?.signal) ?? null;
             }
             // 第三级：会话头里的 cwd（可能没有 sessions 服务，取不到就算了）
             if (!cwd && ownerSessionId) {
@@ -1375,14 +1413,20 @@ export function apply(ctx, config) {
               const h = sessions?.get?.(ownerSessionId)?.header;
               if (typeof h?.cwd === 'string' && h.cwd) cwd = h.cwd;
             }
-          } catch (e) { cwdErr = e; }
+          } catch (e) { cwdErr = e ?? new Error('工作目录查询失败'); }
           if (stopped()) return aborted();
+          if (cwdErr) {
+            const why = redactSecrets(String(cwdErr.message ?? cwdErr)).slice(0, 180);
+            d.updateTaskFields(id, { status: 'failed', errorSummary: why, updatedAt: Date.now(), completedAt: Date.now() });
+            emitEvent(null, id, 'task.failed', 'coordinator', why);
+            return { ok: false, text: `建任务失败：${why}（taskId=${id}）` };
+          }
           if (!cwd) {
             // 第四级：退回宿主进程目录，但**打标记**，不假装拿到了会话目录。
             // 宁可跑在进程目录并标注，也不要随机拒建（反馈原话）。
             cwd = process.cwd();
             cwdFallback = true;
-            log(`建任务 ${id}：拿不到会话 cwd${cwdErr ? `（${String(cwdErr.message).slice(0, 120)}）` : ''}，退回宿主进程目录 ${cwd}（cwdFallback=true）`);
+            log(`建任务 ${id}：拿不到会话 cwd，退回宿主进程目录 ${cwd}（cwdFallback=true）`);
           }
           // 落账：cwd 与是否退回过进程目录都要记下来，事后能分辨「这条任务跑在哪儿」。
           {
@@ -1466,7 +1510,7 @@ export function apply(ctx, config) {
                 emitEvent(null, id, 'task.failed', 'coordinator', 'sandbox.confine 不可用');
                 return { ok: false, text: `建任务失败：会话策略是 ${policy.mode} 但宿主没有 sandbox.confine，拒绝无沙箱执行。（taskId=${id}）` };
               }
-              const sandboxed = await sb.confine(wrapped, policy);
+              const sandboxed = await sb.confine(wrapped, policy, exec?.signal);
               if (stopped()) return aborted();
               if (!Array.isArray(sandboxed?.argv) || !sandboxed.argv.length) {
                 d.updateTaskFields(id, { status: 'failed', errorSummary: 'sandbox.confine 返回空 argv', updatedAt: Date.now(), completedAt: Date.now() });
@@ -1528,21 +1572,41 @@ export function apply(ctx, config) {
             return { ok: false, text: `建任务失败：${label}（${msg.slice(0, 160)}）——${hint}。（taskId=${id}）` };
           }
           try {
-          const baseChildEnv = mergeChildEnv(scrubbedParentEnv(), sandboxedEnv);
-          const childEnv = jobCmdViaEnv !== null
-            ? mergeChildEnv(baseChildEnv, { [JOB_CMD_ENV]: expandCmdEnvOnce(jobCmdViaEnv, baseChildEnv, cwd) })
-            : baseChildEnv;
+            const subprocess = svc('subprocess');
+            const managed = typeof subprocess?.spawn === 'function';
+            // The native runner owns process-tree termination. It transports
+            // argv rather than accepting Node's windowsVerbatimArguments.
+            if (managed && process.platform === 'win32' && verbatim) {
+              argv = [...argv.slice(0, -1), `%${JOB_CMD_ENV}%`];
+              jobCmdViaEnv = firstLine;
+            }
+            const baseChildEnv = mergeChildEnv(scrubbedParentEnv(), sandboxedEnv);
+            const childEnv = jobCmdViaEnv !== null
+              ? mergeChildEnv(baseChildEnv, { [JOB_CMD_ENV]: expandCmdEnvOnce(jobCmdViaEnv, baseChildEnv, cwd) })
+              : baseChildEnv;
+            // subprocess.spawn merges overrides onto its own parent base.
+            // Explicit removals preserve the coordinator's stricter scrub.
+            const removals = managed ? Object.fromEntries(Object.keys(process.env)
+              .filter(k => SENSITIVE_ENV_RE.test(k) || /^DSH_/i.test(k)).map(k => [k, undefined])) : null;
             if (stopped()) return aborted();
             const started = registry.start({
               kind: 'bash',
-              label: title,
+              label: safeTitle,
+              description: safeTitle,
+              attached: false,
+              ...(exec?.callId ? { toolCall: {
+                callId: exec.callId, rootCallId: exec.rootCallId ?? exec.callId,
+              } } : {}),
               owner: ownerSessionId || undefined,
               run(job) {
                 // 关键：用 argv（confine 后的结果），不是 parts。
                 // 0.1.4–0.1.7 一直 spawn(parts...) —— confine 白算了，沙箱 100% 绕过（审计 P0-1）。
                 // argv 里已经是完整命令行（如 ['cmd.exe','/d','/s','/c', 原文] 或 confine 给的形式），
                 // 所以 shell 不能再开一层，否则会二次解析、把引号搞坏。
-                const child = spawn(argv[0], argv.slice(1), {
+                const child = managed ? subprocess.spawn({
+                  argv, cwd, env: { ...removals, ...childEnv }, graceMs: 1500,
+                  stdio: { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe' },
+                }) : spawn(argv[0], argv.slice(1), {
                   shell: false,
                   windowsHide: true,
                   cwd,
@@ -1569,10 +1633,6 @@ export function apply(ctx, config) {
                 });
                 // 异步 error 不接住会把整个宿主进程打崩（audit P1-2）：cwd 被删、权限不足、
                 // 进程数上限都会走这条。接住并当成失败结算，别让它冒到 EventEmitter。
-                child.on('error', (e) => {
-                  try { job.append(`\n[coordinator] spawn 失败：${String(e).slice(0, 200)}\n`, { channel: 'stderr' }); } catch { /* 推不进也不影响结算 */ }
-                  try { job.updateProgress('启动失败'); } catch { /* 注册表无此方法 */ }
-                });
                 const decodeOut = makeChunkDecoder();
                 const decodeErr = makeChunkDecoder();
                 // JobHandle.updateProgress(line)：注册表把它投影到 JobView.progress，
@@ -1601,6 +1661,13 @@ export function apply(ctx, config) {
                   cancel() {
                     // 必须在动手杀之前先标记：taskkill 可能极快，close 可能在
                     // 同步路径上就排到队列前面 —— 标记晚了会漏。
+                    // Propagate a native refusal to jobs.kill. The registry deliberately
+                    // leaves the job running when cancel throws, so a retry is possible.
+                    if (managed) {
+                      child.terminate();
+                      cancelMarker?.();
+                      return;
+                    }
                     try { cancelMarker?.(); } catch { /* 标记失败不影响杀 */ }
                     // 必须连子孙一起杀：只杀父 shell 的话，它下面的真进程会变孤儿继续跑，
                     // 台账标了 cancelled、进程还在（审计 P1-2 ③）。
@@ -1645,12 +1712,15 @@ export function apply(ctx, config) {
                     let cancelRequested = false;
                     // spawn 失败时 close 不一定触发（进程根本没起来），done 会永久悬空。
                     // 监听 error 单独收口，避免任务永远卡在 running（审计 P1-2）。
-                    child.on('error', (e) => {
-                      resolve({ status: 'failed', detail: `spawn error: ${String(e).slice(0, 180)}` });
-                    });
+                    const onError = (e) => {
+                      const why = redactSecrets(String(e)).slice(0, 180);
+                      try { job.append(`\n[coordinator] spawn 失败：${why}\n`, { channel: 'stderr' }); } catch { /* 已结算 */ }
+                      try { job.updateProgress('启动失败'); } catch { /* 旧版宿主 */ }
+                      resolve({ status: cancelRequested ? 'killed' : 'failed', detail: `spawn error: ${why}` });
+                    };
                     // close 第二参是 signal：被信号杀掉时 code 为 null，光看 code 会误报
                     // 「exit null」。把 signal 一起写进 detail（审计 P1-2 ②）。
-                    child.on('close', (code, signal) => {
+                    const onClose = (code, signal) => {
                       // 先冲解码器尾巴（不完整的多字节序列 / 判定前残留的缓冲），
                       // 否则最后一行会缺字（审计 P2-6 的一部分）。
                       for (const [dec, ch] of [[decodeOut, 'stdout'], [decodeErr, 'stderr']]) {
@@ -1671,9 +1741,15 @@ export function apply(ctx, config) {
                         return;
                       }
                       resolve(code === 0
-                        ? { status: 'completed' }
-                        : { status: 'failed', detail: how });
-                    });
+                        ? { status: 'completed', exitCode: 0 }
+                        : { status: 'failed', detail: how, ...(typeof code === 'number' ? { exitCode: code } : {}) });
+                    };
+                    if (managed) {
+                      child.done.then(({ exitCode, signal }) => onClose(exitCode, signal), onError);
+                    } else {
+                      child.on('error', onError);
+                      child.on('close', onClose);
+                    }
                     // 把「本进程下发过取消」这个事实交给 cancel() 写。
                     // 用闭包变量而不是查台账：这里是执行层，不该去读台账
                     //（台账是投影，它可能落后；而「我按过取消键」这件事在执行层是确定的）。
@@ -1860,6 +1936,8 @@ export function apply(ctx, config) {
           if (!t.nativeSessionId) {
             // 0.2.4：未解析出真 session id 时不拿 agent 名查 ctx.agents，避免误报「可能已回收」。
             lines.push('原生 agent：未解析出会话 id（无法按 session id 探活）');
+          } else if (isExternalRun(t)) {
+            lines.push('原生 agent：外部提供方正在执行，无本地句柄，等待 subagent/end。');
           } else {
             try {
               const ag = getAgentHandle(ctx, t);
@@ -1992,6 +2070,9 @@ export function apply(ctx, config) {
         }
         const realSid = binding.sid;
         if (realSid) {
+          if (!sameParent(runs.get(String(realSid)), row)) {
+            return { ok: false, text: '拒绝绑定：运行事件的父会话与任务归属不一致。' };
+          }
           // 额外防线：即便宿主没有 subagents 枚举服务，也不允许把已归属其他会话的 nativeSessionId 绑到当前任务。
           const conflict = d.findTaskByNativeSessionOtherOwner(realSid, row.ownerSessionId);
           if (conflict) {
@@ -2034,7 +2115,7 @@ export function apply(ctx, config) {
         let replayText = '';
         if (realSid) {
           const early = earlyEnds.get(String(realSid));
-          if (early) {
+          if (early && sameParent(early.info, row)) {
             if (Date.now() - early.at > 10 * 60_000) {
               earlyEnds.delete(String(realSid));
             } else {
@@ -2177,6 +2258,9 @@ export function apply(ctx, config) {
         }
         if (row.status === 'cancel_requested') {
           return { ok: false, text: `任务正在取消中（cancel_requested），不再投递新指令。` };
+        }
+        if (isExternalRun(row)) {
+          return { ok: false, text: '外部代理没有可追加的本地收件箱，本条指令未投递。' };
         }
         const content = String(args?.content ?? '');
         if (!content.trim()) return { ok: false, text: '指令内容为空' };
@@ -2453,8 +2537,14 @@ export function apply(ctx, config) {
             // 会拿 **agent 名字**去查按 session id 索引的注册表 → 恒空 →
             // 把还活着的 subagent 判成已回收、直接落 cancelled。那是误杀。
             const hasRealId = !!t.nativeSessionId;
-            const ag = hasRealId ? getAgentHandle(ctx, t) : undefined;
-            if (ag && typeof ag.cancel === 'function') {
+            const external = isExternalRun(t);
+            const ag = hasRealId && !external ? getAgentHandle(ctx, t) : undefined;
+            if (external) {
+              scrubPendingOnCancel();
+              preMarkCancelRequested();
+              await interruptExternal(t, exec?.agent);
+              nativeOk = 'subagents.interrupt（外部代理，等待原生结算）';
+            } else if (ag && typeof ag.cancel === 'function') {
               // keepInbox: false（0.2.3，Gemini 补丁采纳）。
               // 先清理 pending 并落 cancel_requested，防止 ag.cancel 同步触发 subagent/end / agent/disposed 时状态错判或被后续覆盖。
               scrubPendingOnCancel();
@@ -2467,7 +2557,9 @@ export function apply(ctx, config) {
               if (typeof subSvc?.interrupt === 'function') {
                 scrubPendingOnCancel();
                 preMarkCancelRequested();
-                await subSvc.interrupt(t.nativeSessionId, { kind: 'user', parentSessionId });
+                await subSvc.interrupt(t.nativeSessionId, typeof subSvc.rootOf === 'function'
+                  ? { kind: 'ancestor', agent: exec?.agent }
+                  : { kind: 'user', parentSessionId });
                 nativeOk = 'subagents.interrupt（keepInbox=true，排队指令未清）';
               } else if (typeof subSvc?.interruptByParent === 'function') {
                 scrubPendingOnCancel();
@@ -2858,7 +2950,13 @@ export function apply(ctx, config) {
       overallStatus: missingRequired.length ? 'incompatible' : degraded.length ? 'degraded' : 'compatible',
       missingRequired,
       degraded,
-      caps: Object.fromEntries(Object.entries(caps).map(([k, c]) => [k, c.status])),
+      caps: {
+        ...Object.fromEntries(Object.entries(caps).map(([k, c]) => [k, c.status])),
+        // Optional enhancements; legacy hosts are still supported without them.
+        'job.managed_process': has(() => typeof ctx.get?.('subprocess', false)?.spawn === 'function'),
+        'job.detach': has(() => typeof ctx.jobs?.detach === 'function'),
+        'subagent.interrupt': has(() => typeof getSubagentsService(ctx)?.interrupt === 'function'),
+      },
       requiredFlags: Object.fromEntries(Object.entries(caps).filter(([, c]) => c.required).map(([k]) => [k, true])),
     };
   }
@@ -3013,6 +3111,23 @@ export function apply(ctx, config) {
   //   'agent/status'({ agent, status: 'idle' | 'running' }) / 'agent/disposed'({ agent })
   // -------------------------------------------------------------------------
   try {
+    const offStart = ctx.on('subagent/start', (info) => {
+      if (pluginDisposed) return;
+      const id = info?.id ?? info?.sessionId ?? info?.childId ?? info?.agentId;
+      if (!id) return;
+      const sid = String(id);
+      earlyEnds.delete(sid);
+      cancelPendingDisposal(sid);
+      runs.delete(sid);
+      runs.set(sid, { local: info.local, runId: info.runId, parentSessionId: info.parentSessionId });
+      // Bound stale entries on hosts where some end events can be lost.
+      if (runs.size > 2048) runs.delete(runs.keys().next().value);
+    });
+    if (typeof offStart === 'function') disposers.push(offStart);
+  } catch (e) {
+    log(`subagent/start 订阅失败：${String(e).slice(0, 160)}`);
+  }
+  try {
     const offEnd = ctx.on('subagent/end', (info) => {
       if (pluginDisposed) return;
       const endSummary = info && typeof info === 'object'
@@ -3030,6 +3145,10 @@ export function apply(ctx, config) {
       const id = info?.sessionId ?? info?.childId ?? info?.agentId ?? info?.id;
       if (!id) return;
       const sid = String(id);
+      const run = runs.get(sid);
+      if (run?.runId && info.runId && run.runId !== info.runId) return;
+      if (run?.parentSessionId && info.parentSessionId && run.parentSessionId !== info.parentSessionId) return;
+      runs.delete(sid);
       cancelPendingDisposal(sid);
       const d = db();
       // 必须两个字段都比：nativeId 存 agent 名（人给的那半），nativeSessionId 存真会话 id（反查那半）。
@@ -3039,7 +3158,8 @@ export function apply(ctx, config) {
       // 不再拉全表前 500 条内存 .find()。原因有两层：
       //   1. 任务累积超 500 条后，活动任务掉出窗口 → 事件到了也匹配不上，结算永久丢失（审计 P1-4）；
       //   2. 旧写法会命中已终态的历史记录然后提前 return，漏掉真正活跃的那条。
-      const tasks = d.findAllActiveByNative(sid, [...ACTIVE], 'subagent');
+      const tasks = d.findAllActiveByNative(sid, [...ACTIVE], 'subagent')
+        .filter((task) => sameParent(info, task) && sameParent(run, task));
       if (!tasks.length) {
         // Mode B 秒结竞态（0.2.2，审计 P2-3）：
         // 子代理可能在前台还没来得及调 task_register_delegation 之前就跑完了 ——
@@ -3053,6 +3173,7 @@ export function apply(ctx, config) {
         earlyEnds.set(sid, {
           at: Date.now(),
           info: {
+            parentSessionId: info.parentSessionId ?? run?.parentSessionId,
             stopReason: info?.stopReason,
             status: info?.status,
             reason: info?.reason,
@@ -3337,6 +3458,19 @@ export function apply(ctx, config) {
         // 而那个 agent 可能早就没了 —— 那样会永远卡在 cancel_requested（issue #1 A4）。
         // 所以这里对 subagent 追一次探活：原生已不在就直接落 lost，别等一个不会来的事件。
         if (t.type === 'subagent' && t.nativeSessionId) {
+          if (isExternalRun(t)) {
+            if (t.status === 'cancel_requested' && t.currentStage !== 'cancel-failed') continue;
+            scrubPendingMessages(d, t.id, '外部任务超时取消');
+            d.updateTaskFields(t.id, { status: 'cancel_requested', currentStage: 'deadline-exceeded',
+              errorSummary: '外部任务超时，等待原生确认', updatedAt: Date.now() });
+            emitEvent(null, t.id, 'task.cancel_requested', 'coordinator', '外部任务超时，调用 subagents.interrupt');
+            try {
+              const caller = getAgentHandle(ctx, { nativeSessionId: t.ownerSessionId });
+              Promise.resolve(interruptExternal(t, caller)).catch((e) => recordCancelFailure(d, t.id, e));
+            } catch (e) { recordCancelFailure(d, t.id, e); }
+            changed += 1;
+            continue;
+          }
           let gone = false;
           let handle = null;
           try {
@@ -3477,6 +3611,7 @@ export function apply(ctx, config) {
     }
     missStreak.clear();
     earlyEnds.clear();
+    runs.clear();
     earlyJobEnds.clear();
     sqlite?.close();
   };

@@ -95,7 +95,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
         const ag = agents.get(candidateSid);
         if (ag && typeof ag === 'object') {
           const agParent = ag.parentSessionId ?? ag.parentId
-            ?? ag.session?.parentSessionId ?? ag.session?.parentId
+            ?? ag.session?.header?.parentSession ?? ag.session?.parentSessionId ?? ag.session?.parentId
             ?? ag.ownerSessionId ?? null;
           if (agParent) {
             if (!hasRealParent || String(agParent) !== parentStr) {
@@ -111,7 +111,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       try {
         const sess = sessions.get(candidateSid);
         const hdr = sess?.header ?? sess;
-        const sessParent = hdr?.parentSessionId ?? hdr?.parentId ?? hdr?.ownerSessionId ?? null;
+        const sessParent = hdr?.parentSession ?? hdr?.parentSessionId ?? hdr?.parentId ?? hdr?.ownerSessionId ?? null;
         if (sessParent) {
           if (!hasRealParent || String(sessParent) !== parentStr) {
             return { ok: false, confirmed: false, reason: `会话 ${candidateSid} 的父会话元数据与当前调用者不一致` };
@@ -125,6 +125,11 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
 
   // 辅助核验 2：利用宿主原生 subagents 服务（listDescendants / listChildren / resolveName）
   // 权威验证调用方传入的 candidateSid 是否确实属于当前父会话的子树。
+  // 0.3+ resolveName searches the whole tree (including "lead" and siblings).
+  // A successful name lookup is not proof that the caller owns that child.
+  const treeWide = typeof sub?.rootOf === 'function';
+  const isChild = (k) => !!k?.id && (k.kind == null || k.kind === 'child')
+    && (k.parentId == null || String(k.parentId) === parentStr);
   const verifyViaSubagents = async (candidateSid, metadataConfirmed) => {
     const canList = typeof sub?.listDescendants === 'function' || typeof sub?.listChildren === 'function';
     const canResolve = typeof sub?.resolveName === 'function';
@@ -160,12 +165,15 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
           ? await sub.listDescendants(parentStr, makeResolveSignal())
           : await sub.listChildren(parentStr);
         const list = Array.isArray(rawList) ? rawList : [];
-        if (list.some((k) => k && String(k.id) === String(candidateSid))) {
+        if (list.some((k) => isChild(k) && String(k.id) === String(candidateSid))) {
           return { ok: true, verified: true };
+        }
+        if (list.some((k) => k?.id && String(k.id) === String(candidateSid))) {
+          return { ok: false, verified: false, reason: '目录只返回诊断项或非直接子会话，不能绑定' };
         }
       } catch {
         // list 查询失败时：若 resolveName 或已正向确权的父会话元数据可证实归属则放行，否则 fail-closed
-        if (canResolve && caller) {
+        if (!treeWide && canResolve && caller) {
           try {
             const r = await sub.resolveName(caller, name, makeResolveSignal());
             if (r && String(r) !== name && String(r) === String(candidateSid)) {
@@ -177,7 +185,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
         return { ok: false, verified: false, reason: '核验子代理归属失败（subagents 服务异常），拒绝盲绑' };
       }
       // 不在子列表中：再给 resolveName 一次机会（兼容 listChildren 只列直接子级或已裁剪结束项）
-      if (canResolve && caller) {
+      if (!treeWide && canResolve && caller) {
         try {
           const r = await sub.resolveName(caller, name, makeResolveSignal());
           if (r && String(r) !== name && String(r) === String(candidateSid)) {
@@ -190,6 +198,10 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
       return { ok: false, verified: false, reason: `子代理会话 ${candidateSid} 不属于当前父会话的子代理列表` };
     }
     // 只有 resolveName（无 listChildren/listDescendants）
+    if (treeWide) {
+      return metadataConfirmed ? { ok: true, verified: true }
+        : { ok: false, verified: false, reason: '缺少子目录，不能仅凭全树名称核验归属' };
+    }
     if (!caller) {
       return { ok: false, verified: false, reason: '缺少调用者身份，无法通过 resolveName 核验子代理归属' };
     }
@@ -231,6 +243,10 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
         const resolved = String(sid);
         const meta = checkMetadataParent(resolved);
         if (!meta.ok) return { sid: null, rejected: true, verified: false, reason: meta.reason };
+        if (treeWide) {
+          const tree = await verifyViaSubagents(resolved, meta.confirmed);
+          if (!tree.ok) return { sid: null, rejected: true, verified: false, reason: tree.reason };
+        }
         return { sid: resolved, rejected: false, verified: true };
       }
     } catch { /* 落到路径二 */ }
@@ -240,7 +256,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
   if (typeof sub.listChildren === 'function' && hasRealParent) {
     try {
       const kids = await sub.listChildren(parentStr);
-      const hits = (Array.isArray(kids) ? kids : []).filter((k) => k && String(k.label ?? '') === name);
+      const hits = (Array.isArray(kids) ? kids : []).filter((k) => isChild(k) && [k.name, k.path, k.label].includes(name));
       if (hits.length > 0) {
         if (hits.length > 1) {
           hits.sort((a, b) => Number(b.createdAt ?? 0) - Number(a.createdAt ?? 0));
@@ -256,7 +272,7 @@ export async function resolveSubagentBinding(ctx, agentName, caller, given) {
   } else if (typeof sub.listDescendants === 'function' && hasRealParent) {
     try {
       const raw = await sub.listDescendants(parentStr, makeResolveSignal());
-      const kids = (Array.isArray(raw) ? raw : []).filter((k) => k && k.kind !== 'diagnostic' && k.id);
+      const kids = (Array.isArray(raw) ? raw : []).filter(isChild);
       const hits = kids.filter((k) => (
         String(k.name ?? '') === name
         || String(k.path ?? '') === name

@@ -114,7 +114,7 @@ try {
       },
     };
 
-    apply(ctx, { profile: profileName });
+    const dispose = apply(ctx, { profile: profileName });
 
     // ToolDefinition.guidance check
     assert.equal(manualPromptCalls, 0, 'DSH 0.3.0 must use ToolDefinition.guidance instead of manual systemPrompt.section');
@@ -153,6 +153,7 @@ try {
     });
     assert.ok(!logs.some((l) => l.includes('SUPER_SECRET_ASSISTANT_PAYLOAD_DO_NOT_LOG')), 'subagent/end log must not dump lastAssistantMessage');
 
+    dispose();
     for (const d of effectDisposers) {
       try { const res = typeof d === 'function' ? d() : null; if (typeof res === 'function') res(); } catch { /* ignore */ }
     }
@@ -172,8 +173,9 @@ try {
       effect(fn) { legacyDisposers.push(fn); return () => {}; },
       on(ev, fn) { if (ev === 'dispose') legacyDisposers.push(fn); return () => {}; },
     };
-    apply(legacyCtx, { profile: profileName });
+    const dispose = apply(legacyCtx, { profile: profileName });
     assert.equal(manualCalls, 1, 'legacy host without tools.setRoot must still call systemPrompt.section');
+    dispose();
     for (const d of legacyDisposers) {
       try { const res = typeof d === 'function' ? d() : null; if (typeof res === 'function') res(); } catch { /* ignore */ }
     }
